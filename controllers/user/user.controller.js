@@ -100,8 +100,10 @@ const sendSMS = async (fullNumber, otp) => {
                 const fullUrl = `${baseURL}?${urlParams}`;
                 const startedAt = Date.now();
                 const response = await axios.get(fullUrl, { timeout: 8000 });
-                // Gateway reply only (the URL holds the SMS password / API key, so it is never printed)
-                const replyText = typeof response.data === 'string' ? response.data : JSON.stringify(response.data);
+                // Gateway reply only (the URL holds the SMS password / API key, so it is never printed).
+                // The reply echoes the SMS text, so every 4–8 digit code in it is hidden.
+                const replyText = (typeof response.data === 'string' ? response.data : JSON.stringify(response.data))
+                    .replace(/\b\d{4,8}\b(?= is your)/g, '******');
                 console.log(`[OTP Debug] SMS gateway ${baseURL} → HTTP ${response.status} in ${Date.now() - startedAt} ms | reply: ${String(replyText).slice(0, 300)}`);
 
                 // Catch SMSGatewayHub server-side ASP.NET SQL Exception
@@ -204,7 +206,10 @@ export const verifyOtp = async (req, res) => {
     try {
         const { number, otp, fcmtoken } = req.body;
 
+        console.log(`[OTP Debug] /verify-otp request number ${JSON.stringify(number)} | otp ${typeof otp}, ${String(otp ?? '').length} chars${/^\d+$/.test(String(otp ?? '')) ? '' : ' (not only digits!)'} | fcmtoken ${fcmtoken ? 'yes' : 'no'}`);
+
         if (!number || !otp) {
+            console.log('[OTP Debug] /verify-otp STOP: number or otp missing');
             return sendErrorResponse(res, HTTP_STATUS.BAD_REQUEST, "Please provide phone number and OTP");
         }
 
@@ -217,6 +222,20 @@ export const verifyOtp = async (req, res) => {
         });
 
         if (!otpRecord) {
+            // Why it failed, without printing any OTP: what is saved for this exact number
+            try {
+                const saved = await OTP.findAll({ where: { number }, attributes: ['otp', 'expiresAt', 'updatedAt'], order: [['updatedAt', 'DESC']], raw: true });
+                const now = new Date();
+                const valid = saved.filter((r) => new Date(r.expiresAt) > now);
+                const typed = String(otp).trim();
+                const matchesExpired = saved.some((r) => String(r.otp) === typed && new Date(r.expiresAt) <= now);
+                const matchesAfterTrim = valid.some((r) => String(r.otp) === typed) && typed !== String(otp);
+                console.log(`[OTP Debug] /verify-otp FAIL for ${JSON.stringify(number)}: saved OTPs for this exact number ${saved.length} (still valid ${valid.length}${valid[0] ? `, newest sent ${new Date(valid[0].updatedAt).toISOString()}` : ''})`
+                    + ` | entered OTP ${matchesExpired ? 'matches an EXPIRED one' : matchesAfterTrim ? 'matches only after removing spaces' : 'matches none of them'}`
+                    + `${saved.length === 0 ? ' | no OTP saved for this number at all → app sent a different number than at /login?' : ''}`);
+            } catch (dbgErr) {
+                console.log(`[OTP Debug] /verify-otp FAIL (debug lookup error: ${dbgErr.message})`);
+            }
             return sendErrorResponse(res, HTTP_STATUS.BAD_REQUEST, "Invalid or expired OTP");
         }
 
