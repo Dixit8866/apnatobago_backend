@@ -176,33 +176,76 @@ export const syncInactivePartiesReKYC = async () => {
     }
 };
 
+/**
+ * Party filters of the Users page (search, KYC, route, round timing, godown); Deleted parties never included.
+ * Used by the list, its Due / Jama boxes and the Due / Jama popup, so all of them always agree.
+ */
+const buildUserSearchWhere = ({ search = '', kycverification, routeCategoryId, deliveryRoundTiming, godownId } = {}) => {
+    const searchWhere = {
+        status: { [Op.ne]: 'Deleted' }
+    };
+    if (search) {
+        searchWhere[Op.or] = [
+            { fullname: { [Op.iLike]: `%${search}%` } },
+            { number: { [Op.iLike]: `%${search}%` } },
+            { email: { [Op.iLike]: `%${search}%` } },
+            { '$businessProfile.shopName$': { [Op.iLike]: `%${search}%` } },
+            { '$businessProfile.shopNameAlt$': { [Op.iLike]: `%${search}%` } }
+        ];
+    }
+    if (kycverification) searchWhere.kycverification = kycverification;
+    if (routeCategoryId) {
+        if (typeof routeCategoryId === 'string' && routeCategoryId.includes(',')) {
+            searchWhere.routeCategoryId = { [Op.in]: routeCategoryId.split(',') };
+        } else {
+            searchWhere.routeCategoryId = routeCategoryId;
+        }
+    }
+    if (deliveryRoundTiming) searchWhere.deliveryRoundTiming = deliveryRoundTiming;
+    if (godownId) searchWhere.godownId = godownId;
+    return searchWhere;
+};
+
+/**
+ * @desc    Parties behind the Users page boxes: type=due → balance above zero (baki),
+ *          type=jama → balance below zero (advance we hold). Same filters as the list.
+ * @route   GET /api/admin/users/party-balances?type=due|jama&search=&kycverification=&routeCategoryId=&godownId=
+ */
+export const getPartyBalances = async (req, res, next) => {
+    try {
+        const type = req.query.type === 'jama' ? 'jama' : 'due';
+        const where = {
+            ...buildUserSearchWhere(req.query),
+            closingBalance: type === 'jama' ? { [Op.lt]: 0 } : { [Op.gt]: 0 }
+        };
+        const rows = await User.findAll({
+            where,
+            attributes: ['id', 'fullname', 'number', 'city', 'closingBalance'],
+            include: [{ model: BusinessProfile, as: 'businessProfile', attributes: ['shopName', 'shopNameAlt'], required: false }],
+            order: [['closingBalance', type === 'jama' ? 'ASC' : 'DESC']],
+            subQuery: false
+        });
+        const parties = rows.map((u) => ({
+            id: u.id,
+            shopName: u.businessProfile?.shopName || u.businessProfile?.shopNameAlt || u.fullname || '-',
+            fullname: u.fullname || '',
+            number: u.number || '',
+            city: u.city || '',
+            amount: Math.round(Math.abs(parseFloat(u.closingBalance || 0)) * 100) / 100
+        }));
+        const total = Math.round(parties.reduce((s, p) => s + p.amount, 0) * 100) / 100;
+        return sendSuccessResponse(res, HTTP_STATUS.OK, 'Party balances fetched.', { type, total, count: parties.length, parties });
+    } catch (error) {
+        next(error);
+    }
+};
+
 export const getAllUsers = async (req, res, next) => {
     try {
         const { page = 1, limit = 50, search = '', status, kycverification, routeCategoryId, deliveryRoundTiming, godownId } = req.query;
         const { limit: limitOptions, offset } = getPaginationOptions(req.query);
 
-        const searchWhere = {
-            status: { [Op.ne]: 'Deleted' }
-        };
-        if (search) {
-            searchWhere[Op.or] = [
-                { fullname: { [Op.iLike]: `%${search}%` } },
-                { number: { [Op.iLike]: `%${search}%` } },
-                { email: { [Op.iLike]: `%${search}%` } },
-                { '$businessProfile.shopName$': { [Op.iLike]: `%${search}%` } },
-                { '$businessProfile.shopNameAlt$': { [Op.iLike]: `%${search}%` } }
-            ];
-        }
-        if (kycverification) searchWhere.kycverification = kycverification;
-        if (routeCategoryId) {
-            if (typeof routeCategoryId === 'string' && routeCategoryId.includes(',')) {
-                searchWhere.routeCategoryId = { [Op.in]: routeCategoryId.split(',') };
-            } else {
-                searchWhere.routeCategoryId = routeCategoryId;
-            }
-        }
-        if (deliveryRoundTiming) searchWhere.deliveryRoundTiming = deliveryRoundTiming;
-        if (godownId) searchWhere.godownId = godownId;
+        const searchWhere = buildUserSearchWhere({ search, kycverification, routeCategoryId, deliveryRoundTiming, godownId });
 
         const CANCELLED_STATUSES = "'Cancelled', 'Admin Cancel', 'User Cancel', 'Delivery Boy Cancel'";
         const where = { ...searchWhere };
