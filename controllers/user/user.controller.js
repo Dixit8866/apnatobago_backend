@@ -81,6 +81,7 @@ const sendSMS = async (fullNumber, otp) => {
         };
 
         const urlParams = new URLSearchParams(smsParams).toString();
+        console.log(`[OTP Debug] SMS start → number ${cleanNumber} (from "${fullNumber}", ${cleanNumber.length} digits) | sender ${smsParams.senderid} | template ${smsParams.dlttemplateid}`);
 
         // Primary working endpoint (smsc.co.in) first to avoid smsgatewayhub server error logs
         const candidateEndpoints = Array.from(new Set([
@@ -97,7 +98,11 @@ const sendSMS = async (fullNumber, otp) => {
         for (const baseURL of candidateEndpoints) {
             try {
                 const fullUrl = `${baseURL}?${urlParams}`;
+                const startedAt = Date.now();
                 const response = await axios.get(fullUrl, { timeout: 8000 });
+                // Gateway reply only (the URL holds the SMS password / API key, so it is never printed)
+                const replyText = typeof response.data === 'string' ? response.data : JSON.stringify(response.data);
+                console.log(`[OTP Debug] SMS gateway ${baseURL} → HTTP ${response.status} in ${Date.now() - startedAt} ms | reply: ${String(replyText).slice(0, 300)}`);
 
                 // Catch SMSGatewayHub server-side ASP.NET SQL Exception
                 if (response.data && typeof response.data === 'object' && response.data.ExceptionType) {
@@ -114,15 +119,18 @@ const sendSMS = async (fullNumber, otp) => {
                     logger.warn(`[SMS Gateway Warning on ${baseURL}]: ${response.data.ErrorMessage} (Code: ${response.data.ErrorCode})`);
                     lastErrorMsg = response.data.ErrorMessage;
                 } else {
+                    console.log(`[OTP Debug] SMS gateway ${baseURL} gave no ErrorCode "000" / status "Success" — counted as sent (check the reply above)`);
                     sentSuccess = true;
                     break;
                 }
             } catch (err) {
                 lastErrorMsg = err.response?.data ? JSON.stringify(err.response.data) : err.message;
                 console.warn(`[SMS Gateway Attempt Failed on ${baseURL}]:`, lastErrorMsg);
+                console.log(`[OTP Debug] SMS gateway ${baseURL} → FAILED: ${err.code || ''} ${err.response?.status ? `HTTP ${err.response.status}` : ''} ${String(lastErrorMsg).slice(0, 300)}`);
             }
         }
 
+        console.log(`[OTP Debug] SMS result for ${cleanNumber}: ${sentSuccess ? 'SENT' : `NOT SENT (last error: ${lastErrorMsg})`}`);
         if (!sentSuccess) {
             console.error(`[SMS Error] All endpoints failed. Last Error: ${lastErrorMsg}`);
             logger.error(`[SMS Send Error]: All endpoints failed. ${lastErrorMsg}`);
@@ -151,6 +159,7 @@ export const sendOtp = async (req, res) => {
         }
 
         const user = await User.findOne({ where: { number } });
+        console.log(`[OTP Debug] /send-otp request number ${JSON.stringify(number)} | party ${user ? `found: ${user.fullname} (${user.status})` : 'NOT found'}`);
         let fullNumber = number;
         if (user && user.dialcode) {
             // Avoid double dialcode (if number already starts with dialcode)
@@ -172,7 +181,10 @@ export const sendOtp = async (req, res) => {
         await OTP.upsert({ number, otp, expiresAt }, { where: { number } });
 
         if (!isTest) {
-            await sendSMS(fullNumber, otp);
+            const smsSent = await sendSMS(fullNumber, otp);
+            console.log(`[OTP Debug] /send-otp done for ${number}: OTP saved, SMS ${smsSent ? 'sent' : 'NOT sent'} (app is told "OTP sent" either way)`);
+        } else {
+            console.log(`[OTP Debug] /send-otp ${number} is the store-review test number: fixed OTP, no SMS`);
         }
 
         return sendSuccessResponse(res, HTTP_STATUS.OK, `OTP sent successfully`);
@@ -355,14 +367,19 @@ export const loginUser = async (req, res) => {
             return sendErrorResponse(res, HTTP_STATUS.BAD_REQUEST, "Please provide mobile number");
         }
 
+        // JSON.stringify shows spaces / +91 the app may have sent
+        console.log(`[OTP Debug] /login request number ${JSON.stringify(number)} | dialcode ${JSON.stringify(dialcode)} | fcmtoken ${fcmtoken ? 'yes' : 'no'}`);
+
         const user = await User.findOne({ where: { number } });
 
         if (!user || user.status === 'Deleted') {
+            console.log(`[OTP Debug] /login STOP for ${JSON.stringify(number)}: ${!user ? 'no party with exactly this number' : 'party status is Deleted'} → "User not registered"`);
             return sendErrorResponse(res, HTTP_STATUS.UNAUTHORIZED, "User not registered with this mobile number");
         }
 
         const pureDialcode = (dialcode || user.dialcode || '+91').replace('+', '');
         const fullNumber = number.startsWith(pureDialcode) ? number : `${pureDialcode}${number}`;
+        console.log(`[OTP Debug] /login party found: ${user.fullname} | status ${user.status} | KYC ${user.kycverification} | SMS to "${fullNumber}"`);
 
         let otp = Math.floor(100000 + Math.random() * 900000).toString();
         const isTest = isTestNumber(number);
@@ -371,9 +388,13 @@ export const loginUser = async (req, res) => {
         }
         const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
         await OTP.upsert({ number, otp, expiresAt }, { where: { number } });
+        console.log(`[OTP Debug] /login OTP saved for ${number}, valid till ${expiresAt.toISOString()}`);
 
         if (!isTest) {
-            await sendSMS(fullNumber, otp);
+            const smsSent = await sendSMS(fullNumber, otp);
+            console.log(`[OTP Debug] /login done for ${number}: SMS ${smsSent ? 'sent' : 'NOT sent'} (app is told "OTP sent" either way)`);
+        } else {
+            console.log(`[OTP Debug] /login ${number} is the store-review test number: fixed OTP, no SMS`);
         }
 
         // Auto-assign Master Godown if not assigned
