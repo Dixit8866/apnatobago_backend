@@ -1,6 +1,6 @@
 import { Op } from 'sequelize';
 import sequelize from '../config/db.js';
-import { Order, User, BusinessProfile } from '../models/index.js';
+import { Order, User, BusinessProfile, OutletOrder, BankSetting } from '../models/index.js';
 import { buildPartyLedgersBulk } from './partyLedger.service.js';
 import logger from '../logger/apiLogger.js';
 
@@ -144,6 +144,105 @@ const buildPartyLine = (party, synced, startMs, endMs, placedToday = []) => {
     };
 };
 
+const num = (v) => Number(v) || 0;
+
+/**
+ * Outlet Orders as one line, same rules as the dashboard:
+ * - cancelled bills and drafts (status Pending) are not sales
+ * - Sales = bill total before kupan, Kupan = bill discount, Cash / Bank = the bill's payments
+ *   (outlet payments have no date of their own, so they count on the bill's day)
+ * - Bank split per bank account with amounts
+ * - each bill's balance = Sales − Kupan − Cash − Bank (pending / partly paid bills keep a balance);
+ *   Opening = balance of all outlet bills before the day, Closing = Opening + the day's balances
+ */
+const buildOutletLine = async (start, end, godownId) => {
+    const godownWhere = godownId ? { godownId } : {};
+    const [bills, drafts, banks] = await Promise.all([
+        OutletOrder.findAll({
+            where: { ...godownWhere, createdAt: { [Op.lt]: end }, orderStatus: { [Op.notIn]: [...CANCELLED_STATUSES, 'Pending'] } },
+            attributes: ['id', 'orderId', 'createdAt', 'totalAmount', 'discountAmount', 'grandTotal', 'paidAmount', 'paymentMode', 'payments'],
+            raw: true,
+        }),
+        OutletOrder.findAll({
+            where: { ...godownWhere, createdAt: { [Op.gte]: start, [Op.lt]: end }, orderStatus: 'Pending' },
+            attributes: ['orderId', 'totalAmount'],
+            raw: true,
+        }),
+        BankSetting.findAll({ attributes: ['id', 'bankName', 'accountName'], paranoid: false, raw: true }),
+    ]);
+    const bankName = new Map(banks.map((b) => [String(b.id), [b.bankName, b.accountName].filter(Boolean).join(' • ') || 'Bank']));
+
+    let opening = 0, sales = 0, cash = 0, bank = 0, kupan = 0, dayBalance = 0;
+    let billCount = 0, unpaidCount = 0, unpaidAmount = 0;
+    const byBank = new Map();
+    for (const o of bills) {
+        const gross = num(o.totalAmount) > 0 ? num(o.totalAmount) : num(o.grandTotal) + num(o.discountAmount);
+        const billKupan = num(o.discountAmount);
+        const list = Array.isArray(o.payments) && o.payments.length
+            ? o.payments
+            : [{ method: o.paymentMode || 'Cash', amount: o.paidAmount }];
+        let billCash = 0, billBank = 0;
+        const billBanks = [];
+        for (const pm of list) {
+            const amt = num(pm?.amount);
+            if (amt <= 0) continue;
+            const m = String(pm?.method || pm?.paymentMode || '').toLowerCase();
+            if (m.includes('kupan') || m.includes('coupon') || m.includes('return')) continue;
+            if (m.includes('bank') || m.includes('online') || m.includes('upi') || pm?.bankSettingId) {
+                billBank += amt;
+                billBanks.push([pm?.bankSettingId ? String(pm.bankSettingId) : '', amt]);
+            } else {
+                billCash += amt;
+            }
+        }
+        const balance = gross - billKupan - billCash - billBank;
+        if (new Date(o.createdAt) < start) {
+            opening += balance;
+            continue;
+        }
+        billCount += 1;
+        sales += gross;
+        kupan += billKupan;
+        cash += billCash;
+        bank += billBank;
+        dayBalance += balance;
+        if (balance > 0.009) { unpaidCount += 1; unpaidAmount += balance; }
+        for (const [id, amt] of billBanks) byBank.set(id, (byBank.get(id) || 0) + amt);
+    }
+
+    const bankSplit = [...byBank.entries()]
+        .map(([id, amount]) => ({ name: id ? (bankName.get(id) || 'Bank') : 'Bank (account not selected)', amount: r2(amount) }))
+        .sort((a, b) => b.amount - a.amount);
+    return {
+        userId: 'outlet',
+        isOutlet: true,
+        partyName: 'Outlet Orders (આઉટલેટ ઓર્ડર)',
+        mobile: '',
+        area: '',
+        opening: r2(opening),
+        sales: r2(sales),
+        cash: r2(cash),
+        bank: r2(bank),
+        bankReceiver: bankSplit.map((b) => `${b.name} ₹${b.amount.toLocaleString('en-IN')}`).join(', '),
+        bankSplit,
+        kupan: r2(kupan),
+        returnVal: 0,
+        closing: r2(opening + dayBalance),
+        adjust: 0,
+        bills: [],
+        pending: [],
+        openOrders: [],
+        outlet: {
+            bills: billCount,
+            unpaidBills: unpaidCount,
+            unpaidAmount: r2(unpaidAmount),
+            drafts: drafts.length,
+            draftAmount: r2(drafts.reduce((s, d) => s + num(d.totalAmount), 0)),
+        },
+        active: billCount > 0,
+    };
+};
+
 /**
  * @param {string} date YYYY-MM-DD (India date); default today
  * @param {Object} [options] { godownId } — only parties of that godown
@@ -165,9 +264,15 @@ export const getDailyPartyHisab = async (date, { godownId = null } = {}) => {
     const parties = allParties.filter((p) => ordering.ids.has(String(p.id)) || ordering.phones.has(last10(p.number)));
     const phoneToUser = new Map(parties.filter((p) => last10(p.number).length >= 7).map((p) => [last10(p.number), p.id]));
     // All parties' ledgers in a few queries (same rows as the Party Ledger page); bill items are not needed here
-    const [placed, ledgers] = await Promise.all([
+    let outletFailed = false;
+    const [placed, ledgers, outletLine] = await Promise.all([
         findOrdersPlaced(start, end, phoneToUser),
         buildPartyLedgersBulk(parties.map((p) => p.id), { includeItems: false }),
+        buildOutletLine(start, end, godownId).catch((err) => {
+            logger.error(`[Daily Party Hisab] outlet line: ${err.message}`);
+            outletFailed = true;
+            return null;
+        }),
     ]);
 
     const failed = [];
@@ -188,16 +293,18 @@ export const getDailyPartyHisab = async (date, { godownId = null } = {}) => {
         (b.closing - a.closing) ||
         (a.sortKey - b.sortKey) ||
         String(a.partyName).localeCompare(String(b.partyName), 'gu'));
-    const rows = list.map(({ sortKey, ...line }, i) => ({ sr: i + 1, ...line }));
+    const partyRows = list.map(({ sortKey, ...line }, i) => ({ sr: i + 1, ...line }));
+    // Outlet Orders line always first; it counts in every money total, not in the party count
+    const rows = outletLine ? [{ sr: null, ...outletLine }, ...partyRows] : partyRows;
 
     const pendingBills = rows.flatMap((r) => r.pending);
-    logger.info(`[Daily Party Hisab] ${day}: ${rows.length} parties (${rows.filter((r) => r.active).length} active) in ${Date.now() - t0} ms`);
+    logger.info(`[Daily Party Hisab] ${day}: ${partyRows.length} parties (${partyRows.filter((r) => r.active).length} active) + outlet in ${Date.now() - t0} ms`);
     return {
         date: day,
         rows,
         totals: {
-            parties: rows.length,
-            activeParties: rows.filter((r) => r.active).length,
+            parties: partyRows.length,
+            activeParties: partyRows.filter((r) => r.active).length,
             opening: sum(rows, 'opening'),
             sales: sum(rows, 'sales'),
             cash: sum(rows, 'cash'),
@@ -210,7 +317,7 @@ export const getDailyPartyHisab = async (date, { godownId = null } = {}) => {
             pendingAmount: sum(pendingBills, 'amount'),
             openOrderCount: rows.reduce((s, r) => s + r.openOrders.length, 0),
         },
-        failedParties: failed.length,
+        failedParties: failed.length + (outletFailed ? 1 : 0),
     };
 };
 

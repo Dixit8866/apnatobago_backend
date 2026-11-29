@@ -446,6 +446,25 @@ export const getAllUsers = async (req, res, next) => {
         });
         const partyDueTotal = Math.round(parseFloat(partyDueTotalRow?.total || 0) * 100) / 100;
 
+        // Total jama (advance we hold for parties): parties whose balance is below zero, same filters
+        const partyJamaRow = await User.findOne({
+            where: {
+                ...searchWhere,
+                [Op.and]: [
+                    sequelize.literal('(COALESCE("User"."closingBalance", 0) < 0)')
+                ]
+            },
+            include: search ? [{ model: BusinessProfile, as: 'businessProfile', attributes: [], required: false }] : [],
+            attributes: [
+                [sequelize.fn('COALESCE', sequelize.fn('SUM', sequelize.literal('-"User"."closingBalance"')), 0), 'total'],
+                [sequelize.fn('COUNT', sequelize.fn('DISTINCT', sequelize.col('User.id'))), 'count']
+            ],
+            subQuery: false,
+            raw: true
+        });
+        const partyJamaTotal = Math.round(parseFloat(partyJamaRow?.total || 0) * 100) / 100;
+        const partyJamaCount = Number(partyJamaRow?.count || 0);
+
         const statusCounts = {
             '': totalCount,
             'All': totalCount,
@@ -580,6 +599,8 @@ export const getAllUsers = async (req, res, next) => {
             ...responseData,
             statusCounts,
             partyDueTotal,
+            partyJamaTotal,
+            partyJamaCount,
             routeCounts,
             timingCounts,
             godownCounts
