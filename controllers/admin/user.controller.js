@@ -220,7 +220,17 @@ export const getPartyBalances = async (req, res, next) => {
         };
         const rows = await User.findAll({
             where,
-            attributes: ['id', 'fullname', 'number', 'city', 'closingBalance'],
+            attributes: [
+                'id', 'fullname', 'number', 'city', 'closingBalance',
+                // Same rule as the Users list "Last Order" column (cancelled orders not counted)
+                [sequelize.literal(`(
+                    SELECT MAX(COALESCE(o."orderDate", o."createdAt"))
+                    FROM orders o
+                    WHERE o."userId" = "User".id
+                      AND o."orderStatus" NOT IN ('Cancelled', 'Admin Cancel', 'User Cancel', 'Delivery Boy Cancel')
+                      AND o."deletedAt" IS NULL
+                )`), 'lastOrderDate']
+            ],
             include: [{ model: BusinessProfile, as: 'businessProfile', attributes: ['shopName', 'shopNameAlt'], required: false }],
             order: [['closingBalance', type === 'jama' ? 'ASC' : 'DESC']],
             subQuery: false
@@ -231,6 +241,7 @@ export const getPartyBalances = async (req, res, next) => {
             fullname: u.fullname || '',
             number: u.number || '',
             city: u.city || '',
+            lastOrderDate: u.get('lastOrderDate') || null,
             amount: Math.round(Math.abs(parseFloat(u.closingBalance || 0)) * 100) / 100
         }));
         const total = Math.round(parties.reduce((s, p) => s + p.amount, 0) * 100) / 100;

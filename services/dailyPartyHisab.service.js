@@ -155,14 +155,45 @@ const num = (v) => Number(v) || 0;
  * - each bill's balance = Sales − Kupan − Cash − Bank (pending / partly paid bills keep a balance);
  *   Opening = balance of all outlet bills before the day, Closing = Opening + the day's balances
  */
+/**
+ * Money of one outlet bill (dashboard rules): Sales before kupan, Kupan = discount, Cash / Bank from its payments,
+ * balance = Sales − Kupan − Cash − Bank (above 0: still to collect, below 0: more taken than the bill).
+ */
+const outletBillMoney = (o) => {
+    const gross = num(o.totalAmount) > 0 ? num(o.totalAmount) : num(o.grandTotal) + num(o.discountAmount);
+    const kupan = num(o.discountAmount);
+    const list = Array.isArray(o.payments) && o.payments.length
+        ? o.payments
+        : [{ method: o.paymentMode || 'Cash', amount: o.paidAmount }];
+    let cash = 0, bank = 0;
+    const banks = [];
+    const skipped = [];
+    for (const pm of list) {
+        const amt = num(pm?.amount);
+        if (amt <= 0) continue;
+        const m = String(pm?.method || pm?.paymentMode || '').toLowerCase();
+        if (m.includes('kupan') || m.includes('coupon') || m.includes('return')) { skipped.push({ method: pm?.method || pm?.paymentMode, amount: amt }); continue; }
+        if (m.includes('bank') || m.includes('online') || m.includes('upi') || pm?.bankSettingId) {
+            bank += amt;
+            banks.push([pm?.bankSettingId ? String(pm.bankSettingId) : '', amt]);
+        } else {
+            cash += amt;
+        }
+    }
+    return { gross, kupan, cash, bank, banks, skipped, balance: gross - kupan - cash - bank, fromList: Array.isArray(o.payments) && o.payments.length > 0 };
+};
+
+const OUTLET_BILL_ATTRIBUTES = ['id', 'orderId', 'createdAt', 'customerName', 'customerPhone', 'shopName', 'orderStatus', 'paymentStatus', 'totalAmount', 'discountAmount', 'grandTotal', 'paidAmount', 'paymentMode', 'payments'];
+const outletBillsUpTo = (end, godownId) => OutletOrder.findAll({
+    where: { ...(godownId ? { godownId } : {}), createdAt: { [Op.lt]: end }, orderStatus: { [Op.notIn]: [...CANCELLED_STATUSES, 'Pending'] } },
+    attributes: OUTLET_BILL_ATTRIBUTES,
+    raw: true,
+});
+
 const buildOutletLine = async (start, end, godownId) => {
     const godownWhere = godownId ? { godownId } : {};
     const [bills, drafts, banks] = await Promise.all([
-        OutletOrder.findAll({
-            where: { ...godownWhere, createdAt: { [Op.lt]: end }, orderStatus: { [Op.notIn]: [...CANCELLED_STATUSES, 'Pending'] } },
-            attributes: ['id', 'orderId', 'createdAt', 'totalAmount', 'discountAmount', 'grandTotal', 'paidAmount', 'paymentMode', 'payments'],
-            raw: true,
-        }),
+        outletBillsUpTo(end, godownId),
         OutletOrder.findAll({
             where: { ...godownWhere, createdAt: { [Op.gte]: start, [Op.lt]: end }, orderStatus: 'Pending' },
             attributes: ['orderId', 'totalAmount'],
@@ -176,26 +207,7 @@ const buildOutletLine = async (start, end, godownId) => {
     let billCount = 0, unpaidCount = 0, unpaidAmount = 0;
     const byBank = new Map();
     for (const o of bills) {
-        const gross = num(o.totalAmount) > 0 ? num(o.totalAmount) : num(o.grandTotal) + num(o.discountAmount);
-        const billKupan = num(o.discountAmount);
-        const list = Array.isArray(o.payments) && o.payments.length
-            ? o.payments
-            : [{ method: o.paymentMode || 'Cash', amount: o.paidAmount }];
-        let billCash = 0, billBank = 0;
-        const billBanks = [];
-        for (const pm of list) {
-            const amt = num(pm?.amount);
-            if (amt <= 0) continue;
-            const m = String(pm?.method || pm?.paymentMode || '').toLowerCase();
-            if (m.includes('kupan') || m.includes('coupon') || m.includes('return')) continue;
-            if (m.includes('bank') || m.includes('online') || m.includes('upi') || pm?.bankSettingId) {
-                billBank += amt;
-                billBanks.push([pm?.bankSettingId ? String(pm.bankSettingId) : '', amt]);
-            } else {
-                billCash += amt;
-            }
-        }
-        const balance = gross - billKupan - billCash - billBank;
+        const { gross, kupan: billKupan, cash: billCash, bank: billBank, banks: billBanks, balance } = outletBillMoney(o);
         if (new Date(o.createdAt) < start) {
             opening += balance;
             continue;
@@ -240,6 +252,55 @@ const buildOutletLine = async (start, end, godownId) => {
             draftAmount: r2(drafts.reduce((s, d) => s + num(d.totalAmount), 0)),
         },
         active: billCount > 0,
+    };
+};
+
+/**
+ * Outlet bills (up to the end of the day) whose balance is not zero — the bills behind the outlet line's
+ * Opening / Closing. Positive: still to collect. Negative: more money written on the bill than the bill.
+ * Net of all balances = outlet Closing of that day.
+ */
+export const getOutletOpenBills = async (date, { godownId = null } = {}) => {
+    const day = /^\d{4}-\d{2}-\d{2}$/.test(String(date || '')) ? date : todayIST();
+    const start = new Date(`${day}T00:00:00.000+05:30`);
+    const end = new Date(start.getTime() + DAY_MS);
+    const [bills, banks] = await Promise.all([
+        outletBillsUpTo(end, godownId),
+        BankSetting.findAll({ attributes: ['id', 'bankName', 'accountName'], paranoid: false, raw: true }),
+    ]);
+    const bankName = new Map(banks.map((b) => [String(b.id), [b.bankName, b.accountName].filter(Boolean).join(' • ') || 'Bank']));
+    const list = [];
+    let toCollect = 0, extraTaken = 0;
+    for (const o of bills) {
+        const m = outletBillMoney(o);
+        if (Math.abs(m.balance) < 0.01) continue;
+        if (m.balance > 0) toCollect += m.balance; else extraTaken += -m.balance;
+        list.push({
+            id: o.id,
+            orderId: o.orderId,
+            createdAt: o.createdAt,
+            customer: o.shopName || o.customerName || '-',
+            phone: o.customerPhone || '',
+            orderStatus: o.orderStatus,
+            paymentStatus: o.paymentStatus,
+            sales: r2(m.gross),
+            kupan: r2(m.kupan),
+            cash: r2(m.cash),
+            bank: r2(m.bank),
+            banks: m.banks.map(([id, amt]) => ({ name: id ? (bankName.get(id) || 'Bank') : 'Bank (account not selected)', amount: r2(amt) })),
+            notCounted: m.skipped,
+            paymentsMissing: !m.fromList,
+            grandTotal: r2(o.grandTotal),
+            paidAmount: r2(o.paidAmount),
+            balance: r2(m.balance),
+            beforeDay: new Date(o.createdAt) < start,
+        });
+    }
+    list.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    return {
+        date: day,
+        bills: list,
+        totals: { count: list.length, toCollect: r2(toCollect), extraTaken: r2(extraTaken), net: r2(toCollect - extraTaken) },
     };
 };
 
@@ -321,4 +382,4 @@ export const getDailyPartyHisab = async (date, { godownId = null } = {}) => {
     };
 };
 
-export default { getDailyPartyHisab, todayIST };
+export default { getDailyPartyHisab, getOutletOpenBills, todayIST };
