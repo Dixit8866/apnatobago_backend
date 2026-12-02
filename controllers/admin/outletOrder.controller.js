@@ -376,6 +376,9 @@ export const getOutletOrders = async (req, res) => {
         const { limit, offset, page } = pagination;
 
         const whereCondition = {};
+        // "Verify બાકી" tab: bills of every date still waiting for Payment Verify (drafts / cancelled never need it)
+        const isVerifyPendingTab = status === 'VerifyPending';
+        const VERIFY_SKIP_STATUSES = ['Pending', 'Cancelled', 'Admin Cancel', 'User Cancel', 'Delivery Boy Cancel'];
 
         if (userId) {
             whereCondition.userId = userId;
@@ -396,7 +399,7 @@ export const getOutletOrders = async (req, res) => {
                 { customerPhone: { [Op.iLike]: `%${search}%` } },
                 { shopName: { [Op.iLike]: `%${search}%` } }
             ];
-        } else if (!userId) {
+        } else if (!userId && !isVerifyPendingTab) {
             if (startDate || endDate) {
                 const sDate = startDate ? new Date(startDate) : new Date('2020-01-01');
                 sDate.setHours(0, 0, 0, 0);
@@ -412,6 +415,11 @@ export const getOutletOrders = async (req, res) => {
             } else if (status && status !== 'All' && status !== 'History' && status !== 'PaymentCollection') {
                 whereCondition.orderStatus = status;
             }
+        }
+
+        if (isVerifyPendingTab) {
+            whereCondition.paymentVerifiedAt = null;
+            whereCondition.orderStatus = { [Op.notIn]: VERIFY_SKIP_STATUSES };
         }
 
         const result = await OutletOrder.findAndCountAll({
@@ -553,7 +561,7 @@ export const getOutletOrders = async (req, res) => {
             return d.toISOString().split('T')[0];
         };
         let previousRange = null;
-        if (!search && !userId) {
+        if (!search && !userId && !isVerifyPendingTab) {
             if (startDate && endDate) {
                 const days = Math.round((new Date(endDate) - new Date(startDate)) / 86400000) + 1;
                 if (days > 0) {
@@ -610,15 +618,17 @@ export const getOutletOrders = async (req, res) => {
 
         const baseCountWhere = godownId ? { godownId } : {};
 
-        const [todayCount, totalHistoryCount] = await Promise.all([
+        const [todayCount, totalHistoryCount, verifyPendingCount] = await Promise.all([
             OutletOrder.count({ where: { ...baseCountWhere, createdAt: { [Op.between]: [startOfToday, endOfToday] } } }),
-            OutletOrder.count({ where: baseCountWhere })
+            OutletOrder.count({ where: baseCountWhere }),
+            OutletOrder.count({ where: { ...baseCountWhere, paymentVerifiedAt: null, orderStatus: { [Op.notIn]: VERIFY_SKIP_STATUSES } } })
         ]);
 
         const statusCounts = {
             Today: todayCount,
             History: totalHistoryCount,
-            PaymentCollection: totalHistoryCount
+            PaymentCollection: totalHistoryCount,
+            VerifyPending: verifyPendingCount
         };
 
         const formatted = formatPaginatedResponse({ count: result.count, rows: formattedRows }, page, limit);
