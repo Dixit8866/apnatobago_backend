@@ -350,12 +350,15 @@ export const getAllOrders = async (req, res) => {
                 return `${year}-${month}-${day}`;
             };
 
-            // For Delivered and Payment Verify tabs, strictly filter by actual delivery/fulfillment date
+            // For Delivered and Payment Verify tabs, filter by the bill's delivery date — the same date the
+            // Party Ledger uses (deliveredAt → packagingAt → createdAt). updatedAt is not used: any later save
+            // (e.g. a Party Ledger sync) changes it, which made old bills show up in today's Delivered tab.
             if (forStatus === 'Delivered' || forStatus === 'Payment Verify') {
                 return {
                     [Op.or]: [
                         { deliveredAt: { [Op.between]: [sDate, eDate] } },
-                        { deliveredAt: null, updatedAt: { [Op.between]: [sDate, eDate] } }
+                        { deliveredAt: null, packagingAt: { [Op.between]: [sDate, eDate] } },
+                        { deliveredAt: null, packagingAt: null, createdAt: { [Op.between]: [sDate, eDate] } }
                     ]
                 };
             }

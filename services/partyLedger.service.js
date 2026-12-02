@@ -834,13 +834,14 @@ export const syncPartyLedger = async (userId, { forceRebuild = false, transactio
                 try {
                     const isLast = r.orderId === lastVerifiedOrder.orderId;
                     const targetDue = isLast ? (latestClosingBalance > 0 ? latestClosingBalance : 0) : 0;
+                    // silent: a ledger recalculation must not change the bill's updatedAt
                     await Order.update(
                         {
                             dueAmount: targetDue,
                             creditAmount: targetDue,
                             paymentStatus: targetDue <= 1e-7 ? 'Paid' : 'Partial'
                         },
-                        { where: { id: r.orderId }, transaction }
+                        { where: { id: r.orderId }, transaction, silent: true }
                     );
                 } catch (ordErr) {
                     logger.warn(`[syncPartyLedger Order update warning]: ${ordErr.message}`);
@@ -854,7 +855,7 @@ export const syncPartyLedger = async (userId, { forceRebuild = false, transactio
             try {
                 await Order.update(
                     { dueAmount: 0 },
-                    { where: { id: writtenOffPendingRows.map(r => r.orderId) }, transaction }
+                    { where: { id: writtenOffPendingRows.map(r => r.orderId) }, transaction, silent: true }
                 );
             } catch (ordErr) {
                 logger.warn(`[syncPartyLedger written-off Order update warning]: ${ordErr.message}`);
