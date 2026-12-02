@@ -19,6 +19,9 @@ initReminderCron();
 import { initOrderNotificationCron } from './utils/orderNotificationCron.js';
 initOrderNotificationCron();
 
+import { initOtpCleanupCron, removeExpiredOtps } from './utils/otpCleanupCron.js';
+initOtpCleanupCron();
+
 import { syncInactivePartiesReKYC } from './controllers/admin/user.controller.js';
 
 // Import Models for seeding
@@ -123,7 +126,10 @@ const startServer = async () => {
 
         // Re-KYC check: automatically demote parties with 30+ days no-order to pending
         await syncInactivePartiesReKYC();
-        
+
+        // Unused OTPs already piled up in the otps table: remove the expired ones once at startup
+        await removeExpiredOtps();
+
         server.listen(PORT, '0.0.0.0', () => {
             console.log(`[Server] running in ${process.env.NODE_ENV} mode on port ${PORT}`);
             console.log(`[Network] Access at http://192.168.1.50:${PORT}`);
