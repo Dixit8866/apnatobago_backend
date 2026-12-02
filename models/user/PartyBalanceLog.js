@@ -44,6 +44,11 @@ const PartyBalanceLog = sequelize.define('PartyBalanceLog', {
     createdByName: {
         type: DataTypes.STRING,
         allowNull: true,
+    },
+    // type 'RECEIPT' (Party Ledger "Add" entry without a bill): { cash, bank, bankSettingId, bankName, kupan, returnVal }
+    details: {
+        type: DataTypes.JSONB,
+        allowNull: true,
     }
 }, {
     timestamps: true,

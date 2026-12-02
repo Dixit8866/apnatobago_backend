@@ -92,6 +92,9 @@ const sanitizeReturnNote = (rawNotes) => {
 export const BALANCE_RESET = 'BALANCE_RESET';
 export const BALANCE_RESET_CARRY = 'BALANCE_RESET_CARRY';
 export const BALANCE_RESET_WRITEOFF = 'BALANCE_RESET_WRITEOFF';
+// Party Ledger "Add" entry without a bill (payment came, no order): Sales 0, Cash / Bank / Kupan / Return from
+// PartyBalanceLog.details, dated when it is entered (never back-dated, so older rows do not change)
+export const LEDGER_RECEIPT = 'RECEIPT';
 
 // Orders shown in the Party Ledger: Packaging onwards
 const LEDGER_ORDER_STATUSES = ['packaging', 'packed', 'shipping', 'delivered', 'payment collect', 'payment verify', 'completed'];
@@ -262,7 +265,7 @@ const LEDGER_BANK_ATTRIBUTES = ['id', 'bankName', 'accountName'];
 const LEDGER_BOY_ATTRIBUTES = ['id', 'name'];
 const LEDGER_ITEM_ATTRIBUTES = ['id', 'orderId', 'quantity', 'price', 'variantId'];
 const LEDGER_VARIANT_ATTRIBUTES = ['id', 'purchasePrice'];
-const LEDGER_LOG_ATTRIBUTES = ['id', 'userId', 'orderId', 'type', 'amount', 'previousBalance', 'note', 'createdByName', 'createdAt'];
+const LEDGER_LOG_ATTRIBUTES = ['id', 'userId', 'orderId', 'type', 'amount', 'previousBalance', 'note', 'createdByName', 'createdAt', 'details'];
 const LEDGER_RETURN_ATTRIBUTES = ['id', 'userId', 'orderId', 'returnAmount', 'quantity', 'price', 'reason', 'createdAt'];
 const LEDGER_RETURN_SKIP_STATUSES = ['Cancelled', 'Rejected'];
 
@@ -454,6 +457,31 @@ const buildLedgerRows = ({ user, orders, balanceLogs, allUserReturns }) => {
         // NEVER process logs linked to an order! Order dues/credits are handled through Order itself.
         if (log.orderId) continue;
 
+        // Party Ledger "Add" entry: one row with its own Cash / Bank / Kupan / Return, no sales
+        if (String(log.type || '').toUpperCase() === LEDGER_RECEIPT) {
+            const d = log.details || {};
+            const amt = (v) => Math.max(0, parseFloat(v || 0) || 0);
+            const bankAmt = amt(d.bank);
+            const logDate = new Date(log.createdAt || Date.now());
+            chronologicalTransactions.push({
+                type: 'RECEIPT',
+                orderId: null,
+                dateObj: logDate,
+                billNo: `RCPT-${String(log.id).slice(0, 6).toUpperCase()}`,
+                sales: 0,
+                purchaseCost: 0,
+                profit: 0,
+                cash: amt(d.cash),
+                bank: bankAmt,
+                bankReceiver: bankAmt > 0 ? (d.bankName || 'Bank') : '-',
+                kupan: amt(d.kupan),
+                returnVal: amt(d.returnVal),
+                returnNote: String(log.note || '').trim() || '-',
+                sortTime: logDate.getTime()
+            });
+            continue;
+        }
+
         const autoNote = String(log.note || '').toLowerCase();
         if (
             autoNote.includes('overpayment') ||
@@ -480,6 +508,10 @@ const buildLedgerRows = ({ user, orders, balanceLogs, allUserReturns }) => {
 
         const logType = String(log.type || '').toUpperCase();
         const logDate = log.createdAt || new Date();
+        // Split saved when the row was edited with Bank / Kupan / Return (no split = the whole amount is cash)
+        const split = log.details && typeof log.details === 'object' ? log.details : null;
+        const splitAmt = (v) => Math.max(0, parseFloat(v || 0) || 0);
+        const adminReceiver = log.createdByName ? `Admin • ${log.createdByName}` : 'Admin';
 
         if (logType === 'JAMA' || logType === 'PAYMENT') {
             chronologicalTransactions.push({
@@ -490,11 +522,11 @@ const buildLedgerRows = ({ user, orders, balanceLogs, allUserReturns }) => {
                 sales: 0,
                 purchaseCost: 0,
                 profit: 0,
-                cash: logAmt,
-                bank: 0,
-                bankReceiver: log.createdByName ? `Admin • ${log.createdByName}` : 'Admin',
-                kupan: 0,
-                returnVal: 0,
+                cash: split ? splitAmt(split.cash) : logAmt,
+                bank: split ? splitAmt(split.bank) : 0,
+                bankReceiver: split && splitAmt(split.bank) > 0 ? (split.bankName || 'Bank') : adminReceiver,
+                kupan: split ? splitAmt(split.kupan) : 0,
+                returnVal: split ? splitAmt(split.returnVal) : 0,
                 returnNote: '-', // Never place automatic return note!
                 sortTime: new Date(logDate).getTime()
             });
@@ -507,11 +539,11 @@ const buildLedgerRows = ({ user, orders, balanceLogs, allUserReturns }) => {
                 sales: logAmt,
                 purchaseCost: 0,
                 profit: 0,
-                cash: 0,
-                bank: 0,
-                bankReceiver: '-',
-                kupan: 0,
-                returnVal: 0,
+                cash: split ? splitAmt(split.cash) : 0,
+                bank: split ? splitAmt(split.bank) : 0,
+                bankReceiver: split && splitAmt(split.bank) > 0 ? (split.bankName || 'Bank') : '-',
+                kupan: split ? splitAmt(split.kupan) : 0,
+                returnVal: split ? splitAmt(split.returnVal) : 0,
                 returnNote: '-', // Never place automatic return note!
                 sortTime: new Date(logDate).getTime()
             });
@@ -1154,6 +1186,76 @@ export const recordManualPartyEntry = async ({
 };
 
 /**
+ * Party Ledger "Add" entry: the party paid without a bill today. One ledger row dated now (never back-dated,
+ * so older rows and older days' hisab stay as they are): Sales 0, Cash / Bank / Kupan / Return,
+ * Closing = Opening − Cash − Bank − Kupan − Return. Daily Order No. Hisab counts it on today's date.
+ * Return here is an amount only (no stock comes back).
+ */
+export const recordLedgerReceipt = async ({
+    userId,
+    cash = 0,
+    bank = 0,
+    bankSettingId = null,
+    kupan = 0,
+    returnVal = 0,
+    note = '',
+    createdById = null,
+    createdByName = 'Admin'
+}) => {
+    const r2 = (v) => Math.round((parseFloat(v) || 0) * 100) / 100;
+    const amounts = { cash: r2(cash), bank: r2(bank), kupan: r2(kupan), returnVal: r2(returnVal) };
+    if (Object.values(amounts).some(v => !Number.isFinite(v) || v < 0)) {
+        const err = new Error('રકમ ખોટી છે, 0 કે તેથી વધુ રકમ લખો. (Amounts must be 0 or more)');
+        err.statusCode = 400;
+        throw err;
+    }
+    const total = r2(amounts.cash + amounts.bank + amounts.kupan + amounts.returnVal);
+    if (total <= 0) {
+        const err = new Error('Cash, Online, Kupan કે Return માંથી કોઈ એક રકમ લખો. (Enter at least one amount)');
+        err.statusCode = 400;
+        throw err;
+    }
+
+    let bankName = null;
+    if (amounts.bank > 0) {
+        const account = bankSettingId ? await BankSetting.findByPk(bankSettingId, { attributes: LEDGER_BANK_ATTRIBUTES, paranoid: false }) : null;
+        if (!account) {
+            const err = new Error('Online રકમ માટે બેંક ખાતું પસંદ કરો. (Select a bank account for Online)');
+            err.statusCode = 400;
+            throw err;
+        }
+        bankName = `${account.bankName || 'Bank'}${account.accountName ? ` • ${account.accountName}` : ''}`;
+    }
+
+    const party = await User.findByPk(userId, { attributes: ['id'] });
+    if (!party) {
+        const err = new Error('Party not found.');
+        err.statusCode = 404;
+        throw err;
+    }
+
+    // Balance before / after, kept on the log for audit
+    const before = await syncPartyLedger(userId, { persist: false });
+    const previousBalance = r2(before.closingBalance);
+
+    const log = await PartyBalanceLog.create({
+        userId,
+        orderId: null,
+        type: LEDGER_RECEIPT,
+        amount: total,
+        previousBalance,
+        newBalance: r2(previousBalance - total),
+        note: String(note || '').trim() || null,
+        createdById,
+        createdByName,
+        details: { ...amounts, bankSettingId: amounts.bank > 0 ? bankSettingId : null, bankName }
+    });
+
+    const synced = await syncPartyLedger(userId, { forceRebuild: true });
+    return { log, closingBalance: synced.closingBalance };
+};
+
+/**
  * Retrieve edit audit history for a specific bill or transaction
  */
 export const getPartyLedgerEditHistory = async (userId, billNo) => {
@@ -1229,7 +1331,8 @@ export const updatePartyLedgerTransaction = async ({
                 ]
             });
         }
-        if (!order && billNo) {
+        // RCPT-… rows are Party Ledger "Add" entries, not bills (and not a UUID to look up)
+        if (!order && billNo && !String(billNo).startsWith('RCPT-')) {
             const rawBill = String(billNo).replace(/^B-|^#/, '');
             order = await Order.findOne({
                 where: {
@@ -1250,6 +1353,67 @@ export const updatePartyLedgerTransaction = async ({
         const formattedBillNo = billNo || (order ? (order.orderId ? `B-${order.orderId}` : String(order.id).slice(0, 8)) : 'B-UNKNOWN');
         const updatedByName = adminUser?.name || adminUser?.fullname || 'Admin';
         const updatedById = adminUser?.id || null;
+
+        // Party Ledger "Add" entry (RCPT-…): change that entry itself, only on the day it was made
+        // (all amounts 0 = remove the entry). Never adds a second log, so nothing is counted twice.
+        if (!order && String(billNo || '').startsWith('RCPT-')) {
+            const idPrefix = String(billNo).slice(5).toLowerCase();
+            const receipts = await PartyBalanceLog.findAll({ where: { userId: user.id, type: LEDGER_RECEIPT } });
+            const log = receipts.find(l => String(l.id).toLowerCase().startsWith(idPrefix));
+            if (!log) throw new Error('Entry not found.');
+            const istDay = (d) => new Date(new Date(d).getTime() + 330 * 60 * 1000).toISOString().slice(0, 10);
+            if (istDay(log.createdAt) !== istDay(new Date())) {
+                throw new Error('ફક્ત આજની એન્ટ્રી જ સુધારી શકાય. (Only today\'s entry can be edited)');
+            }
+
+            const r2 = (v) => Math.round(Math.max(0, parseFloat(v) || 0) * 100) / 100;
+            const old = log.details || {};
+            const next = { cash: r2(cash), bank: r2(bank), kupan: r2(kupan), returnVal: r2(returnVal) };
+            const total = r2(next.cash + next.bank + next.kupan + next.returnVal);
+            const describe = (d) => `Cash ₹${r2(d.cash)}, Bank ₹${r2(d.bank)}, Kupan ₹${r2(d.kupan)}, Return ₹${r2(d.returnVal)}`;
+
+            if (total <= 0) {
+                await log.destroy();
+            } else {
+                let bankSettingIdToSave = null;
+                let bankName = null;
+                if (next.bank > 0) {
+                    const accountId = bankSettingId || old.bankSettingId;
+                    const account = accountId ? await BankSetting.findByPk(accountId, { attributes: LEDGER_BANK_ATTRIBUTES, paranoid: false }) : null;
+                    if (!account) throw new Error('Online રકમ માટે બેંક ખાતું પસંદ કરો. (Select a bank account for Online)');
+                    bankSettingIdToSave = account.id;
+                    bankName = `${account.bankName || 'Bank'}${account.accountName ? ` • ${account.accountName}` : ''}`;
+                }
+                const newNote = String(returnNote || '').trim();
+                await log.update({
+                    amount: total,
+                    newBalance: r2(parseFloat(log.previousBalance || 0) - total),
+                    details: { ...next, bankSettingId: bankSettingIdToSave, bankName },
+                    ...(newNote && newNote !== '-' ? { note: newNote } : {})
+                });
+            }
+
+            await PartyLedgerEditLog.create({
+                userId: user.id,
+                orderId: null,
+                billNo: formattedBillNo,
+                field: 'Entry',
+                oldValue: describe(old),
+                newValue: total <= 0 ? 'Removed' : describe(next),
+                reason: remarks || (total <= 0 ? 'Entry removed' : 'Entry updated'),
+                updatedById,
+                updatedByName
+            });
+
+            const updatedLedger = await syncPartyLedger(user.id, { forceRebuild: true });
+            const updatedHistory = await getPartyLedgerEditHistory(user.id, formattedBillNo);
+            return {
+                success: true,
+                message: total <= 0 ? 'Entry removed' : 'Entry updated successfully',
+                ledger: updatedLedger,
+                history: updatedHistory
+            };
+        }
 
         if (order) {
             // Validate: only the party's last 3 bills can be edited (same rule as the row's edit button)
@@ -1443,23 +1607,49 @@ export const updatePartyLedgerTransaction = async ({
             order.paidAmount = newCashVal + newBankVal;
             await order.save();
         } else {
-            // For manual ledger rows / balance adjustments
-            const newCashVal = Math.max(0, parseFloat(cash || 0));
-            const newBankVal = Math.max(0, parseFloat(bank || 0));
-            const totalCredits = newCashVal + newBankVal;
+            // Manual ledger rows: PAY-… (JAMA / PAYMENT log) or OPN-… (BAKI / DUE log).
+            // Change that log itself — never add a new one, or the amount is counted twice.
+            const bill = String(formattedBillNo || '');
+            const isPay = bill.startsWith('PAY-');
+            const isOpn = bill.startsWith('OPN-');
+            if (!isPay && !isOpn) throw new Error('આ લાઇન એડિટ કરી શકાતી નથી. (This row cannot be edited)');
 
-            if (totalCredits > 0) {
-                await PartyBalanceLog.create({
-                    userId: user.id,
-                    orderId: null,
-                    type: 'JAMA',
-                    amount: totalCredits,
-                    previousBalance: 0,
-                    newBalance: 0,
-                    note: remarks || `Ledger adjustment for ${formattedBillNo}`,
-                    createdById: updatedById,
-                    createdByName: updatedByName
-                });
+            const idPrefix = bill.slice(4).toLowerCase();
+            const logTypes = isPay ? ['JAMA', 'PAYMENT', 'jama', 'payment'] : ['BAKI', 'DUE', 'baki', 'due'];
+            const manualLogs = await PartyBalanceLog.findAll({ where: { userId: user.id, orderId: null, type: { [Op.in]: logTypes } } });
+            const log = manualLogs.find(l => String(l.id).toLowerCase().startsWith(idPrefix));
+            if (!log) throw new Error('Entry not found.');
+
+            const r2 = (v) => Math.round(Math.max(0, parseFloat(v) || 0) * 100) / 100;
+            const old = log.details || { cash: isPay ? parseFloat(log.amount || 0) : 0, bank: 0, kupan: 0, returnVal: 0 };
+            const next = { cash: r2(cash), bank: r2(bank), kupan: r2(kupan), returnVal: r2(returnVal) };
+            const credits = r2(next.cash + next.bank + next.kupan + next.returnVal);
+            const describe = (d) => `Cash ₹${r2(d.cash)}, Bank ₹${r2(d.bank)}, Kupan ₹${r2(d.kupan)}, Return ₹${r2(d.returnVal)}`;
+
+            let bankSettingIdToSave = null;
+            let bankName = null;
+            if (next.bank > 0) {
+                const accountId = bankSettingId || old.bankSettingId;
+                const account = accountId ? await BankSetting.findByPk(accountId, { attributes: LEDGER_BANK_ATTRIBUTES, paranoid: false }) : null;
+                if (!account) throw new Error('Bank રકમ માટે બેંક ખાતું પસંદ કરો. (Select a bank account for Bank)');
+                bankSettingIdToSave = account.id;
+                bankName = `${account.bankName || 'Bank'}${account.accountName ? ` • ${account.accountName}` : ''}`;
+            }
+            // Cash only keeps the old plain log; any Bank / Kupan / Return is kept as a split
+            const onlyCash = next.bank <= 0 && next.kupan <= 0 && next.returnVal <= 0;
+            const details = onlyCash ? null : { ...next, bankSettingId: bankSettingIdToSave, bankName };
+
+            let removed = false;
+            if (isPay) {
+                if (credits <= 0) {
+                    await log.destroy();
+                    removed = true;
+                } else {
+                    await log.update({ amount: credits, details });
+                }
+            } else {
+                // Baki row: its amount (sales) stays; only the money taken on it changes
+                await log.update({ details: credits > 0 ? { ...next, bankSettingId: bankSettingIdToSave, bankName } : null });
             }
 
             await PartyLedgerEditLog.create({
@@ -1467,9 +1657,9 @@ export const updatePartyLedgerTransaction = async ({
                 orderId: null,
                 billNo: formattedBillNo,
                 field: 'Adjustment',
-                oldValue: '-',
-                newValue: `Cash: ₹${newCashVal.toFixed(2)}, Bank: ₹${newBankVal.toFixed(2)}`,
-                reason: remarks || 'Manual entry update',
+                oldValue: describe(old),
+                newValue: removed ? 'Removed' : describe(next),
+                reason: remarks || (removed ? 'Manual entry removed' : 'Manual entry update'),
                 updatedById,
                 updatedByName
             });

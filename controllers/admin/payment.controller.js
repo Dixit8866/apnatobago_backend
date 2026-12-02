@@ -647,7 +647,8 @@ export const getDailyReconciliationReport = async (req, res) => {
         const jamaAdjustmentsList = uniqueJamaLogs.map(log => {
             const lAmt = parseFloat(log.amount || 0);
             const typeUpper = String(log.type || '').toUpperCase();
-            if (typeUpper.includes('JAMA') || typeUpper.includes('CREDIT')) {
+            // RECEIPT = Party Ledger "Add" entry (money / kupan / return taken) — a jama, not a baki
+            if (typeUpper.includes('JAMA') || typeUpper.includes('CREDIT') || typeUpper === 'RECEIPT') {
                 walletJamaTotal += lAmt;
             } else {
                 walletBakiTotal += lAmt;

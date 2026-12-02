@@ -138,7 +138,8 @@ const buildPartyLine = (party, synced, startMs, endMs, placedToday = []) => {
         returnVal,
         closing: r2(closing),
         adjust: Math.abs(adjust) >= 0.01 ? adjust : 0,
-        bills: verified.filter((r) => r.orderId).map((r) => r.billNo),
+        // Bill numbers, plus Party Ledger "Add" entries (RCPT-…) made that day
+        bills: verified.filter((r) => r.orderId || String(r.billNo || '').startsWith('RCPT-')).map((r) => r.billNo),
         pending,
         openOrders,
         active: dayRows.length > 0 || openOrders.length > 0,

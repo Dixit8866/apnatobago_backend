@@ -5,6 +5,7 @@ import {
     getPartyLedger,
     syncPartyLedger,
     recordManualPartyEntry,
+    recordLedgerReceipt,
     getPartyLedgerEditHistory,
     updatePartyLedgerTransaction,
     updatePartyOpeningBalance
@@ -89,6 +90,39 @@ export const addManualPartyEntryHandler = async (req, res) => {
     } catch (error) {
         logger.error(`[addManualPartyEntryHandler Error]: ${error.message}`);
         return sendErrorResponse(res, HTTP_STATUS.INTERNAL_SERVER_ERROR, error.message);
+    }
+};
+
+/**
+ * @desc    Party Ledger "Add" entry for today (payment without a bill): Cash / Online / Kupan / Return, Sales 0
+ * @route   POST /api/admin/party-ledger/:userId/receipt
+ * @access  Private (Admin)
+ */
+export const addLedgerReceiptHandler = async (req, res) => {
+    try {
+        const { userId } = req.params;
+        const { cash, bank, bankSettingId, kupan, returnVal, note } = req.body;
+        const adminUser = req.admin || req.user;
+
+        const result = await recordLedgerReceipt({
+            userId,
+            cash,
+            bank,
+            bankSettingId: bankSettingId || null,
+            kupan,
+            returnVal,
+            note,
+            createdById: adminUser?.id || null,
+            createdByName: adminUser?.name || 'Admin'
+        });
+
+        return sendSuccessResponse(res, HTTP_STATUS.CREATED, 'એન્ટ્રી ઉમેરાઈ ગઈ. (Ledger entry added)', {
+            entryId: result.log.id,
+            closingBalance: result.closingBalance
+        });
+    } catch (error) {
+        logger.error(`[addLedgerReceiptHandler Error]: ${error.message}`);
+        return sendErrorResponse(res, error.statusCode || HTTP_STATUS.INTERNAL_SERVER_ERROR, error.message);
     }
 };
 

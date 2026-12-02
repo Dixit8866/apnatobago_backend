@@ -534,6 +534,11 @@ const runManualMigrations = async () => {
         } catch (e) { console.log('[Migration Warning] Outlet orders payment verify columns failed:', e.message); }
 
         try {
+            // Party Ledger "Add" entry (RECEIPT): cash / bank / kupan / return split of one manual entry
+            await sequelize.query('ALTER TABLE party_balance_logs ADD COLUMN IF NOT EXISTS "details" JSONB');
+        } catch (e) { console.log('[Migration Warning] Party balance logs details column failed:', e.message); }
+
+        try {
             // Add mainCategoryId to banners
             await sequelize.query('ALTER TABLE banners ADD COLUMN IF NOT EXISTS "mainCategoryId" UUID REFERENCES main_categories(id) ON DELETE SET NULL');
         } catch (e) { console.log('[Migration Warning] Banners mainCategoryId column failed:', e.message); }

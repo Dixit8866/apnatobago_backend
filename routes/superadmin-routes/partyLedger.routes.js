@@ -3,6 +3,7 @@ import {
     getPartyLedgerHandler,
     syncPartyLedgerHandler,
     addManualPartyEntryHandler,
+    addLedgerReceiptHandler,
     getPartyLedgerEditHistoryHandler,
     updatePartyLedgerTransactionHandler,
     updatePartyOpeningBalanceHandler
@@ -19,5 +20,6 @@ router.put('/:userId/transaction', updatePartyLedgerTransactionHandler);
 router.put('/:userId/opening-balance', updatePartyOpeningBalanceHandler);
 router.post('/:userId/sync', syncPartyLedgerHandler);
 router.post('/:userId/manual-entry', addManualPartyEntryHandler);
+router.post('/:userId/receipt', addLedgerReceiptHandler);
 
 export default router;

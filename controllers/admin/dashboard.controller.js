@@ -232,10 +232,10 @@ export const getDashboardStats = async (req, res) => {
                 where: {
                     ...mainCreatedAtWhere,
                     orderId: null,
-                    type: { [Op.in]: ['JAMA', 'PAYMENT', 'jama', 'payment'] },
+                    type: { [Op.in]: ['JAMA', 'PAYMENT', 'jama', 'payment', 'RECEIPT', 'BAKI', 'DUE', 'baki', 'due'] },
                     amount: { [Op.gt]: 0 }
                 },
-                attributes: ['id', 'amount', 'note', 'createdAt']
+                attributes: ['id', 'type', 'amount', 'note', 'details', 'createdAt']
             }),
             // 5. Sales returns created in the period
             SalesReturn.findAll({
@@ -315,7 +315,11 @@ export const getDashboardStats = async (req, res) => {
         let kupanApp = 0;
         let kupanOutlet = 0;
         let extraIncomeOutlet = 0; // Outlet Payment Verify: money over the bill, counted as profit
-        const received = { appCash: 0, appBank: 0, outletCash: 0, outletBank: 0, manualCash: 0 };
+        const received = { appCash: 0, appBank: 0, outletCash: 0, outletBank: 0, manualCash: 0, manualBank: 0 };
+        // Party Ledger "Add" entries (RECEIPT): their Kupan / Return are credits like a bill's
+        let kupanManual = 0;
+        let manualReturnTotal = 0;
+        let manualReturnCount = 0;
         const pending = { appCount: 0, appAmount: 0, outletDraftCount: 0, outletDraftAmount: 0 };
         const cancelled = { count: 0, amount: 0 };
         const orderStatusCounts = ORDER_STATUS_KEYS.reduce((acc, k) => ({ ...acc, [k]: 0 }), { Cancelled: 0 });
@@ -471,8 +475,22 @@ export const getDashboardStats = async (req, res) => {
 
         // Manual Party Ledger payments (shown as Cash in the ledger)
         for (const log of manualPayments) {
-            const note = String(log.note || '').toLowerCase();
-            if (LEDGER_AUTO_NOTES.some(n => note.includes(n))) continue;
+            const logType = String(log.type || '').toUpperCase();
+            // Cash / Bank / Kupan / Return split: RECEIPT ("Add" entry), or a PAY-/OPN- row edited with a split
+            const split = log.details && typeof log.details === 'object' ? log.details : null;
+            const isBaki = logType === 'BAKI' || logType === 'DUE';
+            if (isBaki && !split) continue; // a plain baki row takes no money
+            if (logType !== 'RECEIPT') {
+                const note = String(log.note || '').toLowerCase();
+                if (LEDGER_AUTO_NOTES.some(n => note.includes(n))) continue;
+            }
+            if (split) {
+                received.manualCash += toNum(split.cash);
+                received.manualBank += toNum(split.bank);
+                kupanManual += toNum(split.kupan);
+                if (toNum(split.returnVal) > 0) { manualReturnTotal += toNum(split.returnVal); manualReturnCount += 1; }
+                continue;
+            }
             received.manualCash += toNum(log.amount);
         }
 
@@ -492,9 +510,11 @@ export const getDashboardStats = async (req, res) => {
         const totalProfit = round2(totalSales - totalPurchaseCost + extraIncomeOutlet);
         const totalBills = billCount + outletBillCount;
         const cashReceived = round2(received.appCash + received.outletCash + received.manualCash);
-        const bankReceived = round2(received.appBank + received.outletBank);
+        salesReturnTotal += manualReturnTotal;
+        salesReturnCount += manualReturnCount;
+        const bankReceived = round2(received.appBank + received.outletBank + received.manualBank);
         const totalReceived = round2(cashReceived + bankReceived);
-        const kupanTotal = round2(kupanApp + kupanOutlet);
+        const kupanTotal = round2(kupanApp + kupanOutlet + kupanManual);
         const totalPurchase = round2(purchaseTotalRaw || 0);
 
         // Party due right now (Party Ledger rule, getPartyCurrentDue): verified bills are in the saved ledger
@@ -749,7 +769,8 @@ export const getDashboardStats = async (req, res) => {
                     appBank: round2(received.appBank),
                     outletCash: round2(received.outletCash),
                     outletBank: round2(received.outletBank),
-                    manualCash: round2(received.manualCash)
+                    manualCash: round2(received.manualCash),
+                    manualBank: round2(received.manualBank)
                 },
                 kupan: kupanTotal,
                 salesReturn: round2(salesReturnTotal),
