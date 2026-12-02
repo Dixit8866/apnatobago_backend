@@ -209,7 +209,7 @@ export const getDashboardStats = async (req, res) => {
             // 2. Outlet orders in the window, all statuses
             OutletOrder.findAll({
                 where: { ...outletDateWhere, ...godownFilter },
-                attributes: ['id', 'orderId', 'userId', 'orderStatus', 'totalAmount', 'discountAmount', 'grandTotal', 'paidAmount', 'paymentMode', 'payments', 'createdAt'],
+                attributes: ['id', 'orderId', 'userId', 'orderStatus', 'totalAmount', 'discountAmount', 'grandTotal', 'paidAmount', 'paymentMode', 'payments', 'extraIncome', 'createdAt'],
                 include: [itemInclude(OutletOrderItem)]
             }),
             // 3. Cash / Bank received on app + direct bills, by payment date
@@ -273,8 +273,9 @@ export const getDashboardStats = async (req, res) => {
                     orderStatus: { [Op.notIn]: [...CANCELLED_STATUSES, 'Pending'] }
                 },
                 attributes: [
-                    [fn('COALESCE', fn('SUM', literal(`GREATEST(COALESCE("OutletOrder"."grandTotal", 0) - COALESCE("OutletOrder"."paidAmount", 0), 0)`)), 0), 'outletDue'],
-                    [fn('COUNT', literal(`CASE WHEN COALESCE("OutletOrder"."grandTotal", 0) - COALESCE("OutletOrder"."paidAmount", 0) > 0.009 THEN 1 END`)), 'outletDueCount']
+                    // Paid includes Extra Income (money over the bill), so due = Grand Total + Extra Income − Paid
+                    [fn('COALESCE', fn('SUM', literal(`GREATEST(COALESCE("OutletOrder"."grandTotal", 0) + COALESCE("OutletOrder"."extraIncome", 0) - COALESCE("OutletOrder"."paidAmount", 0), 0)`)), 0), 'outletDue'],
+                    [fn('COUNT', literal(`CASE WHEN COALESCE("OutletOrder"."grandTotal", 0) + COALESCE("OutletOrder"."extraIncome", 0) - COALESCE("OutletOrder"."paidAmount", 0) > 0.009 THEN 1 END`)), 'outletDueCount']
                 ],
                 raw: true
             }),
@@ -313,6 +314,7 @@ export const getDashboardStats = async (req, res) => {
         let outletBillCount = 0;
         let kupanApp = 0;
         let kupanOutlet = 0;
+        let extraIncomeOutlet = 0; // Outlet Payment Verify: money over the bill, counted as profit
         const received = { appCash: 0, appBank: 0, outletCash: 0, outletBank: 0, manualCash: 0 };
         const pending = { appCount: 0, appAmount: 0, outletDraftCount: 0, outletDraftAmount: 0 };
         const cancelled = { count: 0, amount: 0 };
@@ -323,12 +325,13 @@ export const getDashboardStats = async (req, res) => {
         const categoryMap = new Map();
 
         const trendKey = (ymd) => (trendGroup === 'month' ? ymd.slice(0, 7) : ymd);
-        const addTrend = (ymd, salesAmt, costAmt) => {
+        const addTrend = (ymd, salesAmt, costAmt, extraAmt = 0) => {
             if (!inTrend(ymd)) return;
             const key = trendKey(ymd);
-            const row = trendMap.get(key) || { sales: 0, cost: 0, bills: 0 };
+            const row = trendMap.get(key) || { sales: 0, cost: 0, extra: 0, bills: 0 };
             row.sales += salesAmt;
             row.cost += costAmt;
+            row.extra = (row.extra || 0) + extraAmt;
             row.bills += 1;
             trendMap.set(key, row);
         };
@@ -443,13 +446,15 @@ export const getDashboardStats = async (req, res) => {
             }
 
             const cost = (o.items || []).reduce((sum, it) => sum + getItemCost(it), 0);
-            addTrend(ymd, gross, cost);
+            const extra = toNum(o.extraIncome);
+            addTrend(ymd, gross, cost, extra);
             if (!isMain) continue;
 
             sales.outlet += gross;
             totalPurchaseCost += cost;
             outletBillCount += 1;
             kupanOutlet += toNum(o.discountAmount);
+            extraIncomeOutlet += extra;
             if (o.userId) orderingParties.add(o.userId);
             addItems(o.items);
         }
@@ -484,7 +489,7 @@ export const getDashboardStats = async (req, res) => {
 
         // ── Totals ─────────────────────────────────────────────────────────────────────────
         const totalSales = round2(sales.online + sales.direct + sales.outlet);
-        const totalProfit = round2(totalSales - totalPurchaseCost);
+        const totalProfit = round2(totalSales - totalPurchaseCost + extraIncomeOutlet);
         const totalBills = billCount + outletBillCount;
         const cashReceived = round2(received.appCash + received.outletCash + received.manualCash);
         const bankReceived = round2(received.appBank + received.outletBank);
@@ -559,15 +564,15 @@ export const getDashboardStats = async (req, res) => {
         if (range) {
             if (trendGroup === 'day') {
                 for (let d = trendStartYMD; d <= trendEndYMD; d = addDaysYMD(d, 1)) {
-                    const row = trendMap.get(d) || { sales: 0, cost: 0, bills: 0 };
-                    salesTrend.push({ date: d, total: round2(row.sales), cost: round2(row.cost), profit: round2(row.sales - row.cost), bills: row.bills });
+                    const row = trendMap.get(d) || { sales: 0, cost: 0, extra: 0, bills: 0 };
+                    salesTrend.push({ date: d, total: round2(row.sales), cost: round2(row.cost), profit: round2(row.sales - row.cost + (row.extra || 0)), bills: row.bills });
                 }
             } else {
                 let m = trendStartYMD.slice(0, 7);
                 const lastM = trendEndYMD.slice(0, 7);
                 while (m <= lastM) {
-                    const row = trendMap.get(m) || { sales: 0, cost: 0, bills: 0 };
-                    salesTrend.push({ date: m, total: round2(row.sales), cost: round2(row.cost), profit: round2(row.sales - row.cost), bills: row.bills });
+                    const row = trendMap.get(m) || { sales: 0, cost: 0, extra: 0, bills: 0 };
+                    salesTrend.push({ date: m, total: round2(row.sales), cost: round2(row.cost), profit: round2(row.sales - row.cost + (row.extra || 0)), bills: row.bills });
                     const [y, mo] = m.split('-').map(Number);
                     m = mo === 12 ? `${y + 1}-01` : `${y}-${String(mo + 1).padStart(2, '0')}`;
                 }
@@ -575,7 +580,7 @@ export const getDashboardStats = async (req, res) => {
         } else {
             [...trendMap.keys()].sort().forEach(k => {
                 const row = trendMap.get(k);
-                salesTrend.push({ date: k, total: round2(row.sales), cost: round2(row.cost), profit: round2(row.sales - row.cost), bills: row.bills });
+                salesTrend.push({ date: k, total: round2(row.sales), cost: round2(row.cost), profit: round2(row.sales - row.cost + (row.extra || 0)), bills: row.bills });
             });
         }
 
@@ -729,6 +734,7 @@ export const getDashboardStats = async (req, res) => {
                     outlet: round2(sales.outlet)
                 },
                 totalPurchaseCost: round2(totalPurchaseCost),
+                outletExtraIncome: round2(extraIncomeOutlet), // already inside totalProfit
                 profitMargin: totalSales > 0 ? round2((totalProfit / totalSales) * 100) : 0,
                 totalBills,
                 appBillCount: billCount,

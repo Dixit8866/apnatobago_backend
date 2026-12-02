@@ -519,6 +519,21 @@ const runManualMigrations = async () => {
         } catch (e) { console.log('[Migration Warning] Outlet orders payments column migration failed:', e.message); }
 
         try {
+            // Outlet Payment Verify: extra income + verified time. Bills made before this feature were already counted
+            // everywhere, so the first time the column is added they are marked verified (on their bill time).
+            const [verifyCol] = await sequelize.query(
+                `SELECT 1 FROM information_schema.columns WHERE table_name = 'outlet_orders' AND column_name = 'paymentVerifiedAt'`
+            );
+            await sequelize.query('ALTER TABLE outlet_orders ADD COLUMN IF NOT EXISTS "extraIncome" DECIMAL(12, 2) NOT NULL DEFAULT 0');
+            await sequelize.query('ALTER TABLE outlet_orders ADD COLUMN IF NOT EXISTS "paymentVerifiedBy" VARCHAR(255)');
+            if (!verifyCol.length) {
+                await sequelize.query('ALTER TABLE outlet_orders ADD COLUMN IF NOT EXISTS "paymentVerifiedAt" TIMESTAMP WITH TIME ZONE');
+                await sequelize.query(`UPDATE outlet_orders SET "paymentVerifiedAt" = "createdAt", "paymentVerifiedBy" = 'Old bill (auto)' WHERE "orderStatus" NOT IN ('Pending', 'Cancelled', 'Admin Cancel', 'User Cancel', 'Delivery Boy Cancel')`);
+                console.log('[Migration] outlet_orders.paymentVerifiedAt added; existing outlet bills marked verified');
+            }
+        } catch (e) { console.log('[Migration Warning] Outlet orders payment verify columns failed:', e.message); }
+
+        try {
             // Add mainCategoryId to banners
             await sequelize.query('ALTER TABLE banners ADD COLUMN IF NOT EXISTS "mainCategoryId" UUID REFERENCES main_categories(id) ON DELETE SET NULL');
         } catch (e) { console.log('[Migration Warning] Banners mainCategoryId column failed:', e.message); }

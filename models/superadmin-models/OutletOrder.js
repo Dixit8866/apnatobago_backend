@@ -100,6 +100,21 @@ const OutletOrder = sequelize.define(
             type: DataTypes.BOOLEAN,
             defaultValue: true,
         },
+        // Money taken over the bill at Payment Verify (already inside the Cash / Online payments); counted as profit
+        extraIncome: {
+            type: DataTypes.DECIMAL(12, 2),
+            allowNull: false,
+            defaultValue: 0,
+        },
+        // Set by Payment Verify; only verified bills count in Daily Order No. Hisab
+        paymentVerifiedAt: {
+            type: DataTypes.DATE,
+            allowNull: true,
+        },
+        paymentVerifiedBy: {
+            type: DataTypes.STRING,
+            allowNull: true,
+        },
     },
     {
         timestamps: true,

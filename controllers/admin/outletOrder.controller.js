@@ -458,7 +458,8 @@ export const getOutletOrders = async (req, res) => {
                 });
             }
             const grandTotal = Number(plain.grandTotal || plain.totalAmount || 0);
-            const profit = grandTotal - totalPurchaseCost;
+            // Extra Income (taken over the bill at Payment Verify) is pure profit
+            const profit = grandTotal - totalPurchaseCost + Number(plain.extraIncome || 0);
 
             return {
                 ...plain,
@@ -470,7 +471,7 @@ export const getOutletOrders = async (req, res) => {
         // Compute Financial Summary across all matching orders
         const allOrdersForSummary = await OutletOrder.findAll({
             where: whereCondition,
-            attributes: ['id', 'createdBy', 'grandTotal', 'totalAmount', 'paidAmount', 'paymentMode', 'payments'],
+            attributes: ['id', 'createdBy', 'grandTotal', 'totalAmount', 'paidAmount', 'paymentMode', 'payments', 'extraIncome'],
             include: [
                 {
                     model: OutletOrderItem,
@@ -491,6 +492,7 @@ export const getOutletOrders = async (req, res) => {
         let cashPaid = 0;
         let bankPaid = 0;
         let totalPurchaseCost = 0;
+        let totalExtraIncome = 0;
         const employeeMap = {};
 
         allOrdersForSummary.forEach(o => {
@@ -501,7 +503,10 @@ export const getOutletOrders = async (req, res) => {
 
             const gt = Number(o.grandTotal || o.totalAmount || 0);
             const paid = Number(o.paidAmount || 0);
-            const due = Math.max(0, gt - paid);
+            const extra = Number(o.extraIncome || 0);
+            // Paid includes the Extra Income, so the bill's due is Grand Total + Extra Income − Paid
+            const due = Math.max(0, gt + extra - paid);
+            totalExtraIncome += extra;
 
             totalSales += gt;
             totalPaid += paid;
@@ -539,7 +544,7 @@ export const getOutletOrders = async (req, res) => {
             }
         });
 
-        const totalProfit = totalSales - totalPurchaseCost;
+        const totalProfit = totalSales - totalPurchaseCost + totalExtraIncome;
 
         // Same filter one period earlier (previous day for a one-day filter), for the "vs. previous day" % on the cards
         const shiftDateStr = (str, days) => {
@@ -570,7 +575,7 @@ export const getOutletOrders = async (req, res) => {
         if (previousRange) {
             const prevOrders = await OutletOrder.findAll({
                 where: { ...whereCondition, createdAt: { [Op.between]: previousRange } },
-                attributes: ['grandTotal', 'totalAmount', 'paidAmount'],
+                attributes: ['grandTotal', 'totalAmount', 'paidAmount', 'extraIncome'],
                 raw: true
             });
             previous = { totalOrders: prevOrders.length, totalSales: 0, totalPaid: 0, totalDue: 0 };
@@ -579,7 +584,7 @@ export const getOutletOrders = async (req, res) => {
                 const paid = Number(o.paidAmount || 0);
                 previous.totalSales += gt;
                 previous.totalPaid += paid;
-                previous.totalDue += Math.max(0, gt - paid);
+                previous.totalDue += Math.max(0, gt + Number(o.extraIncome || 0) - paid);
             });
         }
 
@@ -590,6 +595,7 @@ export const getOutletOrders = async (req, res) => {
             cashPaid,
             bankPaid,
             totalPurchaseCost,
+            totalExtraIncome,
             totalProfit,
             employeeBreakdown: Object.values(employeeMap),
             previous
@@ -668,6 +674,114 @@ export const updateOutletOrderStatus = async (req, res) => {
     } catch (error) {
         logger.error(`[updateOutletOrderStatus Error]: ${error.message}`, { stack: error.stack });
         return sendErrorResponse(res, HTTP_STATUS.INTERNAL_SERVER_ERROR, 'Failed to update outlet order status.', error.message);
+    }
+};
+
+/**
+ * @desc    Payment Verify of an Outlet bill — final Cash / Online / Kupan / Credit, plus Extra Income
+ *          (money taken over the bill; it is already inside Cash / Online and counts as profit).
+ *          Must balance: Bill − Kupan − Cash − Online − Credit + Extra Income = 0.
+ *          Credit stays on the bill as its due. Only verified bills count in Daily Order No. Hisab.
+ * @route   PUT /api/admin/outlet-orders/:id/verify-payment
+ * @access  Private (Admin)
+ */
+export const verifyOutletOrderPayment = async (req, res) => {
+    try {
+        const order = await OutletOrder.findByPk(req.params.id);
+        if (!order) {
+            return sendErrorResponse(res, HTTP_STATUS.NOT_FOUND, 'Outlet order not found.');
+        }
+
+        const status = String(order.orderStatus || '');
+        if (status.includes('Cancel')) {
+            return sendErrorResponse(res, HTTP_STATUS.BAD_REQUEST, 'કેન્સલ થયેલ બિલનું પેમેન્ટ વેરિફાય ન થાય. (Cancelled bill cannot be verified)');
+        }
+        if (status === 'Pending') {
+            return sendErrorResponse(res, HTTP_STATUS.BAD_REQUEST, 'Draft બિલનું પેમેન્ટ વેરિફાય ન થાય, પહેલા ઓર્ડર પૂર્ણ કરો. (Draft bill cannot be verified)');
+        }
+
+        const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+        const readAmount = (v) => {
+            if (v === undefined || v === null || v === '') return 0;
+            const n = Number(v);
+            return Number.isFinite(n) ? r2(n) : NaN;
+        };
+        const cash = readAmount(req.body.cash);
+        const online = readAmount(req.body.online);
+        const kupan = readAmount(req.body.kupan);
+        const credit = readAmount(req.body.credit);
+        const extraIncome = readAmount(req.body.extraIncome);
+        const bankSettingId = req.body.bankSettingId || null;
+        const verifyNote = String(req.body.note || '').trim();
+
+        if ([cash, online, kupan, credit, extraIncome].some(v => !Number.isFinite(v) || v < 0)) {
+            return sendErrorResponse(res, HTTP_STATUS.BAD_REQUEST, 'રકમ ખોટી છે, 0 કે તેથી વધુ રકમ લખો. (Amounts must be 0 or more)');
+        }
+
+        const gross = Number(order.totalAmount) > 0 ? r2(order.totalAmount) : r2(Number(order.grandTotal || 0) + Number(order.discountAmount || 0));
+        if (kupan > gross + 0.009) {
+            return sendErrorResponse(res, HTTP_STATUS.BAD_REQUEST, `કુપન બિલ રકમ (₹${gross}) થી વધારે ન હોય. (Kupan cannot exceed the bill)`);
+        }
+        if (extraIncome > r2(cash + online) + 0.009) {
+            return sendErrorResponse(res, HTTP_STATUS.BAD_REQUEST, 'Extra Income, Cash + Online થી વધારે ન હોય. (Extra Income must be inside Cash / Online)');
+        }
+        const remaining = r2(gross - kupan - cash - online - credit + extraIncome);
+        if (Math.abs(remaining) >= 0.01) {
+            return sendErrorResponse(res, HTTP_STATUS.BAD_REQUEST, `હિસાબ મળતો નથી, બાકી ₹${remaining} છે. (Bill − Kupan − Cash − Online − Credit + Extra Income must be 0)`);
+        }
+
+        // Online: one bank account; a bill already split over several accounts keeps its split when the amount is unchanged
+        const existing = Array.isArray(order.payments) ? order.payments : [];
+        const isBankPayment = (pm) => {
+            const m = String(pm?.method || pm?.paymentMode || '').toLowerCase();
+            return m.includes('bank') || m.includes('online') || m.includes('upi') || Boolean(pm?.bankSettingId);
+        };
+        const existingBank = existing.filter(pm => isBankPayment(pm) && Number(pm?.amount) > 0);
+        let bankRows = [];
+        if (online > 0) {
+            if (bankSettingId) {
+                bankRows = [{ method: 'Bank', bankSettingId, amount: online }];
+            } else if (existingBank.length && Math.abs(r2(existingBank.reduce((s, pm) => s + Number(pm.amount || 0), 0)) - online) < 0.01) {
+                bankRows = existingBank.map(pm => ({ method: 'Bank', bankSettingId: pm.bankSettingId || null, amount: r2(pm.amount) }));
+            } else {
+                return sendErrorResponse(res, HTTP_STATUS.BAD_REQUEST, 'Online રકમ માટે બેંક ખાતું પસંદ કરો. (Select a bank account for Online)');
+            }
+        }
+
+        const newPayments = [
+            ...(cash > 0 ? [{ method: 'Cash', bankSettingId: null, amount: cash }] : []),
+            ...bankRows
+        ];
+        const paid = r2(cash + online);
+        const grandTotal = r2(Math.max(0, gross - kupan));
+        const paymentStatus = credit > 0.009 ? (paid > 0 ? 'Partial' : 'Pending') : 'Paid';
+        const verifier = req.user?.name || req.user?.fullname || 'Admin';
+        const wasVerified = Boolean(order.paymentVerifiedAt);
+
+        await order.update({
+            payments: newPayments,
+            paidAmount: paid,
+            discountAmount: kupan,
+            grandTotal,
+            paymentStatus,
+            paymentMode: newPayments.length > 1 ? 'Multiple' : (newPayments[0]?.method || order.paymentMode || 'Cash'),
+            extraIncome,
+            paymentVerifiedAt: order.paymentVerifiedAt || new Date(),
+            paymentVerifiedBy: verifier,
+            ...(verifyNote ? { note: order.note ? `${order.note} | Verify: ${verifyNote}` : `Verify: ${verifyNote}` } : {})
+        });
+
+        logActivity(req, {
+            module: 'Outlet Orders',
+            action: 'UPDATE',
+            description: `${wasVerified ? 'Re-verified' : 'Verified'} payment of Outlet Order #${order.orderId}: Cash ₹${cash}, Online ₹${online}, Kupan ₹${kupan}, Credit ₹${credit}, Extra Income ₹${extraIncome}`,
+            metadata: { orderId: order.id, cash, online, bankSettingId, kupan, credit, extraIncome, wasVerified }
+        });
+
+        return sendSuccessResponse(res, HTTP_STATUS.OK, 'પેમેન્ટ વેરિફાય થઈ ગયું. (Outlet payment verified)', order);
+    } catch (error) {
+        logger.error(`[verifyOutletOrderPayment Error]: ${error.message}`, { stack: error.stack });
+        return sendErrorResponse(res, HTTP_STATUS.INTERNAL_SERVER_ERROR, 'Failed to verify outlet payment.', error.message);
     }
 };
 

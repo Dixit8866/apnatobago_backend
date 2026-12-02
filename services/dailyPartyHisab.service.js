@@ -7,7 +7,8 @@ import logger from '../logger/apiLogger.js';
 /**
  * Daily Order No. Hisab — every party that has started ordering, one line each, for one day (India time),
  * highest closing balance first, taken from the Party Ledger:
- *   Opening + Today Sales − Cash − Bank − Kupan − Return = Closing
+ *   Opening + Today Sales + Extra Income − Cash − Bank − Kupan − Return = Closing
+ *   (Extra Income exists only on the Outlet Orders line)
  * Opening / Closing are the party's running ledger balance at the start / end of the day, so this page
  * always agrees with the Party Ledger (nothing is stored here: every load reads the ledger again).
  * Like the ledger, a bill counts only after its payment is verified; bills of the day still waiting for
@@ -74,6 +75,7 @@ const emptyLine = (party, balance) => ({
     bankReceiver: '',
     kupan: 0,
     returnVal: 0,
+    extraIncome: 0,
     closing: r2(balance),
     adjust: 0,
     bills: [],
@@ -152,16 +154,20 @@ const num = (v) => Number(v) || 0;
  * - Sales = bill total before kupan, Kupan = bill discount, Cash / Bank = the bill's payments
  *   (outlet payments have no date of their own, so they count on the bill's day)
  * - Bank split per bank account with amounts
- * - each bill's balance = Sales − Kupan − Cash − Bank (pending / partly paid bills keep a balance);
+ * - each bill's balance = Sales − Kupan − Cash − Bank + Extra Income (pending / partly paid bills keep a balance);
  *   Opening = balance of all outlet bills before the day, Closing = Opening + the day's balances
+ * - like party bills, an outlet bill counts only after its Payment Verify (on its bill day);
+ *   the day's bills still waiting for verify are shown separately and not added
  */
 /**
  * Money of one outlet bill (dashboard rules): Sales before kupan, Kupan = discount, Cash / Bank from its payments,
- * balance = Sales − Kupan − Cash − Bank (above 0: still to collect, below 0: more taken than the bill).
+ * Extra Income = money taken over the bill at Payment Verify (it is inside Cash / Bank),
+ * balance = Sales − Kupan − Cash − Bank + Extra Income (above 0: still to collect, below 0: more taken than the bill).
  */
 const outletBillMoney = (o) => {
     const gross = num(o.totalAmount) > 0 ? num(o.totalAmount) : num(o.grandTotal) + num(o.discountAmount);
     const kupan = num(o.discountAmount);
+    const extra = num(o.extraIncome);
     const list = Array.isArray(o.payments) && o.payments.length
         ? o.payments
         : [{ method: o.paymentMode || 'Cash', amount: o.paidAmount }];
@@ -180,34 +186,51 @@ const outletBillMoney = (o) => {
             cash += amt;
         }
     }
-    return { gross, kupan, cash, bank, banks, skipped, balance: gross - kupan - cash - bank, fromList: Array.isArray(o.payments) && o.payments.length > 0 };
+    return { gross, kupan, cash, bank, extra, banks, skipped, balance: gross - kupan - cash - bank + extra, fromList: Array.isArray(o.payments) && o.payments.length > 0 };
 };
 
-const OUTLET_BILL_ATTRIBUTES = ['id', 'orderId', 'createdAt', 'customerName', 'customerPhone', 'shopName', 'orderStatus', 'paymentStatus', 'totalAmount', 'discountAmount', 'grandTotal', 'paidAmount', 'paymentMode', 'payments'];
+const OUTLET_BILL_ATTRIBUTES = ['id', 'orderId', 'createdAt', 'customerName', 'customerPhone', 'shopName', 'orderStatus', 'paymentStatus', 'totalAmount', 'discountAmount', 'grandTotal', 'paidAmount', 'paymentMode', 'payments', 'extraIncome', 'paymentVerifiedAt'];
+// Verified outlet bills only (drafts and cancelled bills are never counted)
 const outletBillsUpTo = (end, godownId) => OutletOrder.findAll({
-    where: { ...(godownId ? { godownId } : {}), createdAt: { [Op.lt]: end }, orderStatus: { [Op.notIn]: [...CANCELLED_STATUSES, 'Pending'] } },
+    where: {
+        ...(godownId ? { godownId } : {}),
+        createdAt: { [Op.lt]: end },
+        orderStatus: { [Op.notIn]: [...CANCELLED_STATUSES, 'Pending'] },
+        paymentVerifiedAt: { [Op.ne]: null },
+    },
     attributes: OUTLET_BILL_ATTRIBUTES,
     raw: true,
 });
 
 const buildOutletLine = async (start, end, godownId) => {
     const godownWhere = godownId ? { godownId } : {};
-    const [bills, drafts, banks] = await Promise.all([
+    const [bills, drafts, unverified, banks] = await Promise.all([
         outletBillsUpTo(end, godownId),
         OutletOrder.findAll({
             where: { ...godownWhere, createdAt: { [Op.gte]: start, [Op.lt]: end }, orderStatus: 'Pending' },
             attributes: ['orderId', 'totalAmount'],
             raw: true,
         }),
+        // The day's bills still waiting for Payment Verify (not counted yet)
+        OutletOrder.findAll({
+            where: {
+                ...godownWhere,
+                createdAt: { [Op.gte]: start, [Op.lt]: end },
+                orderStatus: { [Op.notIn]: [...CANCELLED_STATUSES, 'Pending'] },
+                paymentVerifiedAt: null,
+            },
+            attributes: ['orderId', 'totalAmount', 'grandTotal', 'discountAmount'],
+            raw: true,
+        }),
         BankSetting.findAll({ attributes: ['id', 'bankName', 'accountName'], paranoid: false, raw: true }),
     ]);
     const bankName = new Map(banks.map((b) => [String(b.id), [b.bankName, b.accountName].filter(Boolean).join(' • ') || 'Bank']));
 
-    let opening = 0, sales = 0, cash = 0, bank = 0, kupan = 0, dayBalance = 0;
+    let opening = 0, sales = 0, cash = 0, bank = 0, kupan = 0, extraIncome = 0, dayBalance = 0;
     let billCount = 0, unpaidCount = 0, unpaidAmount = 0;
     const byBank = new Map();
     for (const o of bills) {
-        const { gross, kupan: billKupan, cash: billCash, bank: billBank, banks: billBanks, balance } = outletBillMoney(o);
+        const { gross, kupan: billKupan, cash: billCash, bank: billBank, extra: billExtra, banks: billBanks, balance } = outletBillMoney(o);
         if (new Date(o.createdAt) < start) {
             opening += balance;
             continue;
@@ -217,6 +240,7 @@ const buildOutletLine = async (start, end, godownId) => {
         kupan += billKupan;
         cash += billCash;
         bank += billBank;
+        extraIncome += billExtra;
         dayBalance += balance;
         if (balance > 0.009) { unpaidCount += 1; unpaidAmount += balance; }
         for (const [id, amt] of billBanks) byBank.set(id, (byBank.get(id) || 0) + amt);
@@ -239,6 +263,7 @@ const buildOutletLine = async (start, end, godownId) => {
         bankSplit,
         kupan: r2(kupan),
         returnVal: 0,
+        extraIncome: r2(extraIncome),
         closing: r2(opening + dayBalance),
         adjust: 0,
         bills: [],
@@ -250,6 +275,8 @@ const buildOutletLine = async (start, end, godownId) => {
             unpaidAmount: r2(unpaidAmount),
             drafts: drafts.length,
             draftAmount: r2(drafts.reduce((s, d) => s + num(d.totalAmount), 0)),
+            unverifiedBills: unverified.length,
+            unverifiedAmount: r2(unverified.reduce((s, u) => s + (num(u.totalAmount) > 0 ? num(u.totalAmount) : num(u.grandTotal) + num(u.discountAmount)), 0)),
         },
         active: billCount > 0,
     };
@@ -287,6 +314,7 @@ export const getOutletOpenBills = async (date, { godownId = null } = {}) => {
             kupan: r2(m.kupan),
             cash: r2(m.cash),
             bank: r2(m.bank),
+            extraIncome: r2(m.extra),
             banks: m.banks.map(([id, amt]) => ({ name: id ? (bankName.get(id) || 'Bank') : 'Bank (account not selected)', amount: r2(amt) })),
             notCounted: m.skipped,
             paymentsMissing: !m.fromList,
@@ -372,6 +400,7 @@ export const getDailyPartyHisab = async (date, { godownId = null } = {}) => {
             bank: sum(rows, 'bank'),
             kupan: sum(rows, 'kupan'),
             returnVal: sum(rows, 'returnVal'),
+            extraIncome: sum(rows, 'extraIncome'),
             adjust: sum(rows, 'adjust'),
             closing: sum(rows, 'closing'),
             pendingCount: pendingBills.length,
