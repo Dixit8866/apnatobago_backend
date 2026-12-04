@@ -53,6 +53,7 @@ import ActivityLog from './superadmin-models/ActivityLog.js';
 import StockTransferItem from './superadmin-models/StockTransferItem.js';
 import OutletOrder from './superadmin-models/OutletOrder.js';
 import OutletOrderItem from './superadmin-models/OutletOrderItem.js';
+import OutletCashAdjustment from './superadmin-models/OutletCashAdjustment.js';
 import DailyReconciliation from './superadmin-models/DailyReconciliation.js';
 import AppNoticeSetting from './superadmin-models/AppNoticeSetting.js';
 import NotificationSetting from './superadmin-models/NotificationSetting.js';
@@ -913,6 +914,7 @@ export {
     ActivityLog,
     OutletOrder,
     OutletOrderItem,
+    OutletCashAdjustment,
     DailyReconciliation,
     PartyBalanceLog,
     PartyLedger,

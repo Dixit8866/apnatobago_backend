@@ -1,6 +1,6 @@
 import { Op } from 'sequelize';
 import sequelize from '../config/db.js';
-import { Order, User, BusinessProfile, OutletOrder, BankSetting } from '../models/index.js';
+import { Order, User, BusinessProfile, OutletOrder, OutletCashAdjustment, BankSetting } from '../models/index.js';
 import { buildPartyLedgersBulk } from './partyLedger.service.js';
 import logger from '../logger/apiLogger.js';
 
@@ -205,7 +205,7 @@ const outletBillsUpTo = (end, godownId) => OutletOrder.findAll({
 
 const buildOutletLine = async (start, end, godownId) => {
     const godownWhere = godownId ? { godownId } : {};
-    const [bills, drafts, unverified, banks] = await Promise.all([
+    const [bills, drafts, unverified, gallaAdjustments, banks] = await Promise.all([
         outletBillsUpTo(end, godownId),
         OutletOrder.findAll({
             where: { ...godownWhere, createdAt: { [Op.gte]: start, [Op.lt]: end }, orderStatus: 'Pending' },
@@ -223,9 +223,22 @@ const buildOutletLine = async (start, end, godownId) => {
             attributes: ['orderId', 'totalAmount', 'grandTotal', 'discountAmount'],
             raw: true,
         }),
+        // Galla differences saved at Verify All on this day (Expense / Extra Income). They do not change
+        // the outlet balance (the bills' cash is what customers paid); they show what is left in the galla.
+        OutletCashAdjustment.findAll({
+            where: { ...godownWhere, entryDate: { [Op.gte]: start, [Op.lt]: end } },
+            attributes: ['type', 'amount', 'note', 'cashOnBills', 'cashCounted'],
+            order: [['createdAt', 'ASC']],
+            raw: true,
+        }),
         BankSetting.findAll({ attributes: ['id', 'bankName', 'accountName'], paranoid: false, raw: true }),
     ]);
     const bankName = new Map(banks.map((b) => [String(b.id), [b.bankName, b.accountName].filter(Boolean).join(' • ') || 'Bank']));
+    const gallaExpenses = gallaAdjustments.filter((a) => a.type === 'EXPENSE').map((a) => ({ amount: r2(a.amount), note: a.note || '' }));
+    const gallaExpense = r2(gallaExpenses.reduce((s, a) => s + a.amount, 0));
+    const gallaExtraIncome = r2(gallaAdjustments.filter((a) => a.type === 'EXTRA_INCOME').reduce((s, a) => s + num(a.amount), 0));
+    // Cash found in the galla vs cash on the bills (only the Cash field; Online / Kupan / Baki differences are not galla cash)
+    const gallaCashDiff = r2(gallaAdjustments.reduce((s, a) => s + (num(a.cashCounted) - num(a.cashOnBills)), 0));
 
     let opening = 0, sales = 0, cash = 0, bank = 0, kupan = 0, extraIncome = 0, dayBalance = 0;
     let billCount = 0, unpaidCount = 0, unpaidAmount = 0;
@@ -278,8 +291,14 @@ const buildOutletLine = async (start, end, godownId) => {
             draftAmount: r2(drafts.reduce((s, d) => s + num(d.totalAmount), 0)),
             unverifiedBills: unverified.length,
             unverifiedAmount: r2(unverified.reduce((s, u) => s + (num(u.totalAmount) > 0 ? num(u.totalAmount) : num(u.grandTotal) + num(u.discountAmount)), 0)),
+            // Galla: cash in hand = bills' cash + (cash counted − cash on bills) at Verify All
+            expense: gallaExpense,
+            expenses: gallaExpenses,
+            gallaExtraIncome,
+            gallaCashDiff,
+            gallaCash: r2(cash + gallaCashDiff),
         },
-        active: billCount > 0,
+        active: billCount > 0 || gallaAdjustments.length > 0,
     };
 };
 
@@ -404,6 +423,8 @@ export const getDailyPartyHisab = async (date, { godownId = null } = {}) => {
             extraIncome: sum(rows, 'extraIncome'),
             adjust: sum(rows, 'adjust'),
             closing: sum(rows, 'closing'),
+            outletExpense: rows.find((r) => r.isOutlet)?.outlet?.expense || 0,
+            outletGallaExtraIncome: rows.find((r) => r.isOutlet)?.outlet?.gallaExtraIncome || 0,
             pendingCount: pendingBills.length,
             pendingAmount: sum(pendingBills, 'amount'),
             openOrderCount: rows.reduce((s, r) => s + r.openOrders.length, 0),

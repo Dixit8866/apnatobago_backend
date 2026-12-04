@@ -3773,10 +3773,11 @@ export const getCustomerPaymentsReport = async (req, res) => {
             endOfDate = new Date(now.setHours(23, 59, 59, 999));
         }
 
-        // Match date on deliveredAt, updatedAt, or createdAt
+        // Match date on deliveredAt, else packagingAt (bill date, as in the Party Ledger), or createdAt.
+        // updatedAt is not used: any later save (e.g. a Party Ledger sync) changes it, which pulled old bills into today.
         baseWhere[Op.or] = [
             { deliveredAt: { [Op.between]: [startOfDate, endOfDate] } },
-            { deliveredAt: null, updatedAt: { [Op.between]: [startOfDate, endOfDate] } },
+            { deliveredAt: null, packagingAt: { [Op.between]: [startOfDate, endOfDate] } },
             { createdAt: { [Op.between]: [startOfDate, endOfDate] } }
         ];
 

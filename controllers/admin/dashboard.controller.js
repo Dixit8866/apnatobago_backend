@@ -1,4 +1,4 @@
-import { Order, PurchaseBill, OrderItem, OrderPayment, Product, ProductVariant, MainCategory, User, InventoryStock, Volume, HelpSupport, OutletOrder, OutletOrderItem, SalesReturn, PartyBalanceLog } from '../../models/index.js';
+import { Order, PurchaseBill, OrderItem, OrderPayment, Product, ProductVariant, MainCategory, User, InventoryStock, Volume, HelpSupport, OutletOrder, OutletOrderItem, OutletCashAdjustment, SalesReturn, PartyBalanceLog } from '../../models/index.js';
 import { sendSuccessResponse, sendErrorResponse } from '../../utils/response.util.js';
 import HTTP_STATUS from '../../constants/httpStatusCodes.js';
 import { Op, fn, literal } from 'sequelize';
@@ -339,6 +339,14 @@ export const getDashboardStats = async (req, res) => {
             row.bills += 1;
             trendMap.set(key, row);
         };
+        // Profit-only change on a day (outlet galla Expense / Extra Income): not a bill
+        const addTrendProfit = (ymd, amt) => {
+            if (!inTrend(ymd)) return;
+            const key = trendKey(ymd);
+            const row = trendMap.get(key) || { sales: 0, cost: 0, extra: 0, bills: 0 };
+            row.extra = (row.extra || 0) + amt;
+            trendMap.set(key, row);
+        };
         const addItems = (items) => {
             for (const it of items || []) {
                 const pid = it.productId || it.product?.id;
@@ -463,6 +471,33 @@ export const getDashboardStats = async (req, res) => {
             addItems(o.items);
         }
 
+        // Outlet galla differences saved at Verify All: Expense lowers profit, Extra Income raises it
+        // (extra money found in the galla is cash received). Counted on their day (entryDate).
+        let gallaExpenseOutlet = 0;
+        let gallaExtraOutlet = 0;
+        try {
+            const gallaAdjustments = await OutletCashAdjustment.findAll({
+                where: { ...(range ? { entryDate: { [Op.between]: [fetchStartISO, range.endISO] } } : {}), ...godownFilter },
+                attributes: ['type', 'amount', 'entryDate'],
+                raw: true
+            });
+            for (const a of gallaAdjustments) {
+                const ymd = istYMD(a.entryDate);
+                const amt = toNum(a.amount);
+                if (a.type !== 'EXPENSE' && a.type !== 'EXTRA_INCOME') continue;
+                addTrendProfit(ymd, a.type === 'EXPENSE' ? -amt : amt);
+                if (!inRange(ymd)) continue;
+                if (a.type === 'EXPENSE') {
+                    gallaExpenseOutlet += amt;
+                } else {
+                    gallaExtraOutlet += amt;
+                    received.outletCash += amt;
+                }
+            }
+        } catch (gallaErr) {
+            logger.warn(`[Dashboard outlet galla] ${gallaErr.message}`);
+        }
+
         // Cash / Bank payment records on app + direct bills
         for (const p of orderPayments) {
             const method = String(p.paymentMethod || '').toUpperCase();
@@ -507,7 +542,7 @@ export const getDashboardStats = async (req, res) => {
 
         // ── Totals ─────────────────────────────────────────────────────────────────────────
         const totalSales = round2(sales.online + sales.direct + sales.outlet);
-        const totalProfit = round2(totalSales - totalPurchaseCost + extraIncomeOutlet);
+        const totalProfit = round2(totalSales - totalPurchaseCost + extraIncomeOutlet + gallaExtraOutlet - gallaExpenseOutlet);
         const totalBills = billCount + outletBillCount;
         const cashReceived = round2(received.appCash + received.outletCash + received.manualCash);
         salesReturnTotal += manualReturnTotal;
@@ -755,6 +790,8 @@ export const getDashboardStats = async (req, res) => {
                 },
                 totalPurchaseCost: round2(totalPurchaseCost),
                 outletExtraIncome: round2(extraIncomeOutlet), // already inside totalProfit
+                outletGallaExpense: round2(gallaExpenseOutlet), // already inside totalProfit (minus)
+                outletGallaExtraIncome: round2(gallaExtraOutlet), // already inside totalProfit
                 profitMargin: totalSales > 0 ? round2((totalProfit / totalSales) * 100) : 0,
                 totalBills,
                 appBillCount: billCount,
