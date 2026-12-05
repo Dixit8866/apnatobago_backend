@@ -30,6 +30,7 @@ import PartyLedgerEditLog from './user/PartyLedgerEditLog.js';
 import Vendor from './superadmin-models/Vendor.js';
 import VendorOrder from './superadmin-models/VendorOrder.js';
 import PurchaseBill from './superadmin-models/PurchaseBill.js';
+import VendorPayment from './superadmin-models/VendorPayment.js';
 import Cart from './user/Cart.js';
 import Wishlist from './user/Wishlist.js';
 import AppSettings from './superadmin-models/AppSettings.js';
@@ -204,6 +205,10 @@ User.belongsTo(RouteSection, { foreignKey: 'routeSectionId', as: 'routeSection' 
 // RouteCategory -> Order
 RouteCategory.hasMany(Order, { foreignKey: 'routeCategoryId', as: 'orders' });
 Order.belongsTo(RouteCategory, { foreignKey: 'routeCategoryId', as: 'routeCategory' });
+
+// VendorPayment Associations (money given to a vendor)
+Vendor.hasMany(VendorPayment, { foreignKey: 'vendorId', as: 'payments' });
+VendorPayment.belongsTo(Vendor, { foreignKey: 'vendorId', as: 'vendor' });
 
 // PurchaseBill Associations
 Vendor.hasMany(PurchaseBill, { foreignKey: 'vendorId', as: 'purchaseBills' });
@@ -538,6 +543,11 @@ const runManualMigrations = async () => {
             // Party Ledger "Add" entry (RECEIPT): cash / bank / kupan / return split of one manual entry
             await sequelize.query('ALTER TABLE party_balance_logs ADD COLUMN IF NOT EXISTS "details" JSONB');
         } catch (e) { console.log('[Migration Warning] Party balance logs details column failed:', e.message); }
+
+        try {
+            // Vendor payment against a purchase bill (optional link, shown in the Vendor Ledger)
+            await sequelize.query('ALTER TABLE vendor_payments ADD COLUMN IF NOT EXISTS "purchaseBillId" UUID');
+        } catch (e) { /* table is created by sync on first start */ }
 
         try {
             // Add mainCategoryId to banners
@@ -915,6 +925,7 @@ export {
     OutletOrder,
     OutletOrderItem,
     OutletCashAdjustment,
+    VendorPayment,
     DailyReconciliation,
     PartyBalanceLog,
     PartyLedger,
