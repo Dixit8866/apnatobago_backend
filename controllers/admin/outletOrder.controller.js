@@ -903,6 +903,199 @@ export const verifyOutletOrderPaymentsBulk = async (req, res) => {
     }
 };
 
+// ── Verify of one day: see / correct (Daily Order No. Hisab → Outlet Orders) ──
+const VERIFY_DAY_MS = 24 * 60 * 60 * 1000;
+const parseVerifyDay = (value) => {
+    const day = String(value || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return null;
+    const start = new Date(`${day}T00:00:00.000+05:30`);
+    if (Number.isNaN(start.getTime())) return null;
+    return { day, start, end: new Date(start.getTime() + VERIFY_DAY_MS) };
+};
+
+/**
+ * One day's verify, as the day's Outlet line in Daily Order No. Hisab counts it: the verified outlet bills of
+ * that day (as they are now) and the Expense / Extra Income saved on that day.
+ * Verified amounts = bills + each saved difference (per field when it was saved per field, else on Cash).
+ */
+const loadVerifyDay = async ({ start, end }, godownId, transaction = null) => {
+    const godownWhere = godownId ? { godownId } : {};
+    const inDay = { [Op.gte]: start, [Op.lt]: end };
+    const lock = transaction ? { transaction, lock: transaction.LOCK.UPDATE } : {};
+    const bills = await OutletOrder.findAll({
+        where: { ...godownWhere, createdAt: inDay, paymentVerifiedAt: { [Op.ne]: null }, orderStatus: { [Op.notIn]: VERIFY_SKIP_ORDER_STATUSES } },
+        attributes: ['id', 'orderId', 'createdAt', 'godownId', 'totalAmount', 'discountAmount', 'grandTotal', 'paidAmount', 'paymentMode', 'payments', 'paymentVerifiedAt', 'paymentVerifiedBy'],
+        order: [['createdAt', 'ASC']],
+        ...lock
+    });
+    const adjustments = await OutletCashAdjustment.findAll({
+        where: { ...godownWhere, entryDate: inDay },
+        order: [['createdAt', 'ASC']],
+        ...lock
+    });
+    const pendingBills = await OutletOrder.count({
+        where: { ...godownWhere, createdAt: inDay, paymentVerifiedAt: null, orderStatus: { [Op.notIn]: VERIFY_SKIP_ORDER_STATUSES } },
+        ...(transaction ? { transaction } : {})
+    });
+
+    const rows = bills.map(o => ({ id: o.id, orderId: o.orderId, ...outletVerifyMoney(o) }));
+    const totals = sumVerifyTotals(rows);
+    const expected = Object.fromEntries(VERIFY_FIELDS.map(f => [f, roundMoney(totals[f])]));
+    const delta = Object.fromEntries(VERIFY_FIELDS.map(f => [f, 0]));
+    for (const a of adjustments) {
+        const d = a.details || {};
+        if (d.actual && d.expected) {
+            VERIFY_FIELDS.forEach(f => { delta[f] += (Number(d.actual[f]) || 0) - (Number(d.expected[f]) || 0); });
+        } else {
+            // Older galla entries (cash count only)
+            delta.cash += (a.type === 'EXPENSE' ? -1 : 1) * (Number(a.amount) || 0);
+        }
+    }
+    const actual = Object.fromEntries(VERIFY_FIELDS.map(f => [f, roundMoney(expected[f] + delta[f])]));
+    const notes = [...new Set(adjustments.map(a => String(a.note || '').trim()).filter(Boolean))];
+    const verifiedAt = bills.reduce((max, b) => (b.paymentVerifiedAt && new Date(b.paymentVerifiedAt) > max ? new Date(b.paymentVerifiedAt) : max), new Date(0));
+    return {
+        bills,
+        rows,
+        totals,
+        expected,
+        actual,
+        adjustments,
+        note: notes.join(' • '),
+        pendingBills,
+        verifiedBy: [...new Set(bills.map(b => b.paymentVerifiedBy).filter(Boolean))].join(', '),
+        verifiedAt: verifiedAt.getTime() > 0 ? verifiedAt : null
+    };
+};
+
+/**
+ * @desc    One day's outlet verify: bills of that day (as written) vs the verified amounts saved at Verify All
+ * @route   GET /api/admin/outlet-orders/verify-day?date=YYYY-MM-DD&godownId=
+ * @access  Private (Admin)
+ */
+export const getOutletVerifyDay = async (req, res) => {
+    try {
+        const range = parseVerifyDay(req.query.date);
+        if (!range) return sendErrorResponse(res, HTTP_STATUS.BAD_REQUEST, 'તારીખ ખોટી છે. (Invalid date)');
+        const godownId = UUID_RE.test(String(req.query.godownId || '')) ? req.query.godownId : null;
+        const v = await loadVerifyDay(range, godownId);
+        return sendSuccessResponse(res, HTTP_STATUS.OK, 'Outlet verify of the day fetched successfully.', {
+            date: range.day,
+            bills: v.rows.map(r => ({ id: r.id, orderId: r.orderId, sales: r.sales })),
+            totals: v.totals,
+            expected: v.expected,
+            actual: v.actual,
+            note: v.note,
+            adjustments: v.adjustments.map(a => ({ id: a.id, type: a.type, amount: roundMoney(a.amount), note: a.note, createdBy: a.createdBy, createdAt: a.createdAt })),
+            pendingBills: v.pendingBills,
+            verifiedBy: v.verifiedBy,
+            verifiedAt: v.verifiedAt
+        });
+    } catch (error) {
+        logger.error(`[getOutletVerifyDay Error]: ${error.message}`, { stack: error.stack });
+        return sendErrorResponse(res, HTTP_STATUS.INTERNAL_SERVER_ERROR, 'Failed to load outlet verify of the day.', error.message);
+    }
+};
+
+/**
+ * @desc    Correct a day's outlet verify (a mistake typed at Verify All). The bills are not changed; the day's
+ *          Expense / Extra Income is saved again from the new verified amounts (no difference = removed).
+ * @route   PUT /api/admin/outlet-orders/verify-day
+ *          body: { date, actual: { cash, online, kupan, credit, returnVal }, adjustmentType?, note?, godownId? }
+ * @access  Private (Admin)
+ */
+export const updateOutletVerifyDay = async (req, res) => {
+    const range = parseVerifyDay(req.body?.date);
+    if (!range) return sendErrorResponse(res, HTTP_STATUS.BAD_REQUEST, 'તારીખ ખોટી છે. (Invalid date)');
+    const godownId = UUID_RE.test(String(req.body?.godownId || '')) ? req.body.godownId : null;
+    const isGiven = (v) => v !== undefined && v !== null && String(v).trim() !== '';
+    const rawActual = req.body?.actual && typeof req.body.actual === 'object' ? req.body.actual : null;
+    if (!rawActual || VERIFY_FIELDS.some(f => isGiven(rawActual[f]) && (!Number.isFinite(Number(rawActual[f])) || Number(rawActual[f]) < 0))) {
+        return sendErrorResponse(res, HTTP_STATUS.BAD_REQUEST, 'વેરિફાય રકમ ખોટી છે, 0 કે તેથી વધુ લખો. (Verified amounts must be 0 or more)');
+    }
+    const wantedType = String(req.body?.adjustmentType || '').toUpperCase();
+    const adjustmentNote = String(req.body?.note || '').trim();
+
+    const t = await sequelize.transaction();
+    let committed = false;
+    try {
+        const v = await loadVerifyDay(range, godownId, t);
+        if (!v.bills.length) {
+            await t.rollback();
+            return sendErrorResponse(res, HTTP_STATUS.BAD_REQUEST, 'આ દિવસના કોઈ બિલ વેરિફાય થયા નથી. (No verified outlet bills on this day)');
+        }
+        const expected = v.expected;
+        // An empty field keeps what was saved
+        const actual = Object.fromEntries(VERIFY_FIELDS.map(f => [f, isGiven(rawActual[f]) ? roundMoney(rawActual[f]) : v.actual[f]]));
+        const sumOf = (o) => roundMoney(VERIFY_FIELDS.reduce((s, f) => s + o[f], 0));
+        const diff = roundMoney(sumOf(actual) - sumOf(expected));
+        const type = diff < -0.009 ? 'EXPENSE' : (diff > 0.009 ? 'EXTRA_INCOME' : null);
+        if (type && wantedType && wantedType !== type) {
+            await t.rollback();
+            return sendErrorResponse(res, HTTP_STATUS.BAD_REQUEST, type === 'EXPENSE'
+                ? 'વેરિફાય રકમ બિલ કરતાં ઓછી છે, એટલે ફરક Expense માં જ જાય. (Short: the difference is an Expense)'
+                : 'વેરિફાય રકમ બિલ કરતાં વધારે છે, એટલે ફરક Extra Income માં જ જાય. (Over: the difference is Extra Income)');
+        }
+        if (type === 'EXPENSE' && !adjustmentNote) {
+            await t.rollback();
+            return sendErrorResponse(res, HTTP_STATUS.BAD_REQUEST, `₹${Math.abs(diff)} ક્યાં વપરાયા તેની નોંધ લખો. (Write a note for the expense)`);
+        }
+
+        const editor = req.user?.name || req.user?.fullname || 'Admin';
+        const before = v.adjustments.map(a => ({ type: a.type, amount: roundMoney(a.amount), note: a.note || '' }));
+        let adjustment = null;
+        if (type) {
+            const godownIds = [...new Set(v.bills.map(b => (b.godownId ? String(b.godownId) : '')))];
+            const payload = {
+                type,
+                amount: Math.abs(diff),
+                note: adjustmentNote || null,
+                cashOnBills: expected.cash,
+                cashCounted: actual.cash,
+                details: { expected, actual, editedBy: editor, editedAt: new Date() },
+                billCount: v.rows.length,
+                billIds: v.bills.map(b => b.id),
+                billNos: v.rows.map(r => r.orderId),
+                godownId: godownIds.length === 1 && godownIds[0] ? godownIds[0] : null
+            };
+            if (v.adjustments.length) {
+                // Keep the day's first entry (its date stays), the rest are folded into it
+                adjustment = await v.adjustments[0].update(payload, { transaction: t });
+            } else {
+                const latestBillTime = v.bills.reduce((max, b) => (new Date(b.createdAt) > max ? new Date(b.createdAt) : max), new Date(0));
+                adjustment = await OutletCashAdjustment.create({ ...payload, entryDate: latestBillTime, createdBy: editor }, { transaction: t });
+            }
+        }
+        for (const a of (adjustment ? v.adjustments.slice(1) : v.adjustments)) {
+            await a.destroy({ transaction: t });
+        }
+
+        await t.commit();
+        committed = true;
+
+        const text = (list) => (list.length ? list.map(a => `${a.type === 'EXPENSE' ? 'Expense' : 'Extra Income'} ₹${a.amount}${a.note ? ` (${a.note})` : ''}`).join(', ') : 'no difference');
+        const after = adjustment ? [{ type: adjustment.type, amount: roundMoney(adjustment.amount), note: adjustment.note || '' }] : [];
+        logActivity(req, {
+            module: 'Outlet Orders',
+            action: 'UPDATE',
+            description: `Outlet verify of ${range.day} corrected (${v.rows.length} bills): ${text(before)} → ${text(after)}`,
+            metadata: { date: range.day, billNos: v.rows.map(r => r.orderId), expected, before, actual, after }
+        });
+
+        return sendSuccessResponse(res, HTTP_STATUS.OK, 'વેરિફાય સુધારાઈ ગયું. (Outlet verify updated)', {
+            date: range.day,
+            expected,
+            actual,
+            difference: diff,
+            adjustment
+        });
+    } catch (error) {
+        if (!committed) await t.rollback();
+        logger.error(`[updateOutletVerifyDay Error]: ${error.message}`, { stack: error.stack });
+        return sendErrorResponse(res, HTTP_STATUS.INTERNAL_SERVER_ERROR, 'Failed to update outlet verify.', error.message);
+    }
+};
+
 /**
  * @desc    Get Outlet Order Details by ID
  * @route   GET /api/admin/outlet-orders/:id
