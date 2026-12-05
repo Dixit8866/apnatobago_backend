@@ -227,7 +227,7 @@ const buildOutletLine = async (start, end, godownId) => {
         // the outlet balance (the bills' cash is what customers paid); they show what is left in the galla.
         OutletCashAdjustment.findAll({
             where: { ...godownWhere, entryDate: { [Op.gte]: start, [Op.lt]: end } },
-            attributes: ['type', 'amount', 'note', 'cashOnBills', 'cashCounted'],
+            attributes: ['type', 'amount', 'note', 'cashOnBills', 'cashCounted', 'details'],
             order: [['createdAt', 'ASC']],
             raw: true,
         }),
@@ -240,7 +240,7 @@ const buildOutletLine = async (start, end, godownId) => {
     // Cash found in the galla vs cash on the bills (only the Cash field; Online / Kupan / Baki differences are not galla cash)
     const gallaCashDiff = r2(gallaAdjustments.reduce((s, a) => s + (num(a.cashCounted) - num(a.cashOnBills)), 0));
 
-    let opening = 0, sales = 0, cash = 0, bank = 0, kupan = 0, extraIncome = 0, dayBalance = 0;
+    let opening = 0, sales = 0, cash = 0, bank = 0, kupan = 0, returnVal = 0, extraIncome = 0, dayBalance = 0;
     let billCount = 0, unpaidCount = 0, unpaidAmount = 0;
     const byBank = new Map();
     for (const o of bills) {
@@ -260,9 +260,37 @@ const buildOutletLine = async (start, end, godownId) => {
         for (const [id, amt] of billBanks) byBank.set(id, (byBank.get(id) || 0) + amt);
     }
 
+    // Verify of the day: what was found vs the bills, per field (older galla entries: cash only).
+    // More found than the bills in total (money of sales with no bill) → the day's line uses what was found:
+    // Cash / Bank / Kupan / Return as verified and Today Sales + that extra. Closing stays as the bills give it.
+    // Less found (Expense) → the line stays as the bills say; the Expense is shown on its own.
+    const delta = { cash: 0, online: 0, kupan: 0, credit: 0, returnVal: 0 };
+    for (const a of gallaAdjustments) {
+        const d = a.details || {};
+        if (d.actual && d.expected) {
+            for (const f of Object.keys(delta)) delta[f] += num(d.actual[f]) - num(d.expected[f]);
+        } else {
+            delta.cash += (a.type === 'EXPENSE' ? -1 : 1) * num(a.amount);
+        }
+    }
+    const netVerifyDiff = r2(gallaExtraIncome - gallaExpense);
+    const useVerified = gallaAdjustments.length > 0 && netVerifyDiff > -0.005;
+    let verifySales = 0;
+    let verifyOnline = 0;
+    if (useVerified) {
+        verifySales = r2(delta.cash + delta.online + delta.kupan + delta.returnVal);
+        verifyOnline = r2(delta.online);
+        sales += verifySales;
+        cash += delta.cash;
+        bank += delta.online;
+        kupan += delta.kupan;
+        returnVal += delta.returnVal;
+    }
+
     const bankSplit = [...byBank.entries()]
         .map(([id, amount]) => ({ name: id ? (bankName.get(id) || 'Bank') : 'Bank (account not selected)', amount: r2(amount) }))
         .sort((a, b) => b.amount - a.amount);
+    if (verifyOnline > 0.005) bankSplit.push({ name: 'Online (Verify)', amount: verifyOnline });
     return {
         userId: 'outlet',
         isOutlet: true,
@@ -276,7 +304,7 @@ const buildOutletLine = async (start, end, godownId) => {
         bankReceiver: bankSplit.map((b) => `${b.name} ₹${b.amount.toLocaleString('en-IN')}`).join(', '),
         bankSplit,
         kupan: r2(kupan),
-        returnVal: 0,
+        returnVal: r2(returnVal),
         extraIncome: r2(extraIncome),
         closing: r2(opening + dayBalance),
         adjust: 0,
@@ -292,11 +320,15 @@ const buildOutletLine = async (start, end, godownId) => {
             unverifiedBills: unverified.length,
             unverifiedAmount: r2(unverified.reduce((s, u) => s + (num(u.totalAmount) > 0 ? num(u.totalAmount) : num(u.grandTotal) + num(u.discountAmount)), 0)),
             // Galla: cash in hand = bills' cash + (cash counted − cash on bills) at Verify All
+            // (when the line already uses the verified amounts, Cash is that cash)
             expense: gallaExpense,
             expenses: gallaExpenses,
             gallaExtraIncome,
-            gallaCashDiff,
-            gallaCash: r2(cash + gallaCashDiff),
+            gallaCashDiff: useVerified ? 0 : gallaCashDiff,
+            gallaCash: useVerified ? r2(cash) : r2(cash + gallaCashDiff),
+            // Sales found at Verify with no bill (inside Today Sales)
+            verifySales: r2(verifySales),
+            usesVerified: useVerified,
         },
         active: billCount > 0 || gallaAdjustments.length > 0,
     };
