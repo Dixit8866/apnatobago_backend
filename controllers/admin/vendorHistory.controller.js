@@ -231,6 +231,136 @@ export const getVendorLedger = async (req, res) => {
 };
 
 /**
+ * Payments set against the bills, bill by bill (Vendor Profile):
+ *   a payment made against a bill goes to that bill first; the rest (and payments with no bill) go to the
+ *   oldest bill still pending (FIFO). Kupan and money (Cash + Online) are set separately, kupan first.
+ *   Money left after every bill is paid = advance.
+ */
+const allocatePayments = (bills, payments) => {
+    const list = bills.map(b => ({ ...b, paid: 0, kupanJama: 0, left: r2(b.amount) }));
+    const byId = new Map(list.map(b => [String(b.id), b]));
+    let advance = 0;
+    const put = (bill, amount, field) => {
+        const take = r2(Math.min(bill.left, amount));
+        if (take <= 0) return amount;
+        bill[field] = r2(bill[field] + take);
+        bill.left = r2(bill.left - take);
+        return r2(amount - take);
+    };
+    for (const p of payments) {
+        for (const [field, amount] of [['kupanJama', r2(p.kupan)], ['paid', r2(p.cash + p.online)]]) {
+            let rest = amount;
+            if (rest <= 0) continue;
+            const linked = p.purchaseBillId ? byId.get(String(p.purchaseBillId)) : null;
+            if (linked) rest = put(linked, rest, field);
+            for (const b of list) {
+                if (rest <= 0) break;
+                if (b.left > 0) rest = put(b, rest, field);
+            }
+            advance = r2(advance + rest);
+        }
+    }
+    return { bills: list, advance };
+};
+
+const billStatus = (b) => (b.left <= 0.005 ? 'Full Paid' : (b.paid + b.kupanJama > 0.005 ? 'Partial' : 'Pending'));
+
+/**
+ * @desc    Vendor Profile / Account: cards, Opening + Purchase − Payment = Current Balance for the period, and
+ *          Purchase / Payment / Pending / Kupan details. Bill-wise payment = allocatePayments (as on the To date).
+ * @route   GET /api/admin/vendor-history/:vendorId/account?startDate=&endDate=
+ * @access  Private (Admin)
+ */
+export const getVendorAccount = async (req, res) => {
+    try {
+        const { vendorId } = req.params;
+        if (!UUID_RE.test(String(vendorId || ''))) return sendErrorResponse(res, HTTP_STATUS.BAD_REQUEST, 'Invalid vendor.');
+        const vendor = await Vendor.findByPk(vendorId, { attributes: ['id', 'name', 'companyName', 'vendorId', 'phoneNumber', 'whatsappNumber', 'address', 'gstNumber', 'status'] });
+        if (!vendor) return sendErrorResponse(res, HTTP_STATUS.NOT_FOUND, 'Vendor not found.');
+
+        const { start, end } = readRange(req.query);
+        const [billRows, paymentRows, lastBill] = await Promise.all([
+            PurchaseBill.findAll({
+                where: { vendorId, receivedDate: { [Op.lt]: end } },
+                attributes: ['id', 'billNo', 'totalAmount', 'receivedDate', 'note'],
+                include: [{ model: VendorOrder, as: 'vendorOrder', attributes: ['id', 'orderNo'], required: false }],
+                order: [['receivedDate', 'ASC']]
+            }),
+            VendorPayment.findAll({
+                where: { vendorId, paymentDate: { [Op.lt]: end } },
+                attributes: ['id', 'paymentDate', 'purchaseBillId', 'cash', 'online', 'bankName', 'kupan', 'note', 'createdBy'],
+                order: [['paymentDate', 'ASC'], ['createdAt', 'ASC']],
+                raw: true
+            }),
+            PurchaseBill.findOne({ where: { vendorId }, attributes: ['receivedDate'], order: [['receivedDate', 'DESC']], raw: true }),
+        ]);
+
+        const bills = billRows.map(b => ({
+            id: b.id,
+            billNo: b.billNo,
+            orderNo: b.vendorOrder?.orderNo || '',
+            orderId: b.vendorOrder?.id || null,
+            date: b.receivedDate,
+            amount: r2(b.totalAmount),
+            note: b.note || ''
+        }));
+        const payments = paymentRows.map(p => ({
+            id: p.id,
+            ref: `PAY-${String(p.id).slice(0, 6).toUpperCase()}`,
+            date: p.paymentDate,
+            purchaseBillId: p.purchaseBillId,
+            cash: r2(p.cash),
+            online: r2(p.online),
+            kupan: r2(p.kupan),
+            bankName: p.bankName || '',
+            note: p.note || '',
+            createdBy: p.createdBy || ''
+        }));
+        const { bills: allocated, advance } = allocatePayments(bills, payments);
+        const billNoById = new Map(bills.map(b => [String(b.id), b.billNo]));
+        const inRange = (d) => new Date(d) >= start;
+
+        let opening = 0, purchase = 0, cash = 0, online = 0, kupan = 0;
+        for (const b of bills) { if (inRange(b.date)) purchase += b.amount; else opening += b.amount; }
+        for (const p of payments) {
+            if (inRange(p.date)) { cash += p.cash; online += p.online; kupan += p.kupan; } else opening -= p.cash + p.online + p.kupan;
+        }
+        const payment = r2(cash + online);
+        const current = r2(opening + purchase - payment - kupan);
+
+        const billRow = (b) => ({
+            id: b.id, date: b.date, billNo: b.billNo, orderNo: b.orderNo, orderId: b.orderId, note: b.note,
+            amount: b.amount, paid: b.paid, kupan: b.kupanJama, pending: r2(b.left), status: billStatus(b)
+        });
+        const paymentRow = (p) => ({
+            ...p, total: r2(p.cash + p.online + p.kupan),
+            billNo: p.purchaseBillId ? (billNoById.get(String(p.purchaseBillId)) || '') : ''
+        });
+        const purchaseList = allocated.filter(b => inRange(b.date)).map(billRow);
+        const paymentList = payments.filter(p => inRange(p.date)).map(paymentRow);
+        const pendingList = allocated.filter(b => b.left > 0.005).map(billRow);
+        const kupanList = payments.filter(p => inRange(p.date) && p.kupan > 0).map(paymentRow);
+        const sum = (list, k) => r2(list.reduce((s, x) => s + (Number(x[k]) || 0), 0));
+
+        return sendSuccessResponse(res, HTTP_STATUS.OK, 'Vendor account fetched successfully.', {
+            vendor: {
+                id: vendor.id, name: vendor.name, companyName: vendor.companyName || '', code: vendorCode(vendor),
+                phone: vendor.whatsappNumber || vendor.phoneNumber || '', address: vendor.address || '', gstNumber: vendor.gstNumber || '', status: vendor.status
+            },
+            cards: { purchase: r2(purchase), paid: payment, pending: current, lastPurchase: lastBill?.receivedDate || null },
+            summary: { opening: r2(opening), purchase: r2(purchase), cash: r2(cash), online: r2(online), payment, kupan: r2(kupan), current, advance },
+            purchases: { rows: purchaseList, totals: { amount: sum(purchaseList, 'amount'), paid: sum(purchaseList, 'paid'), kupan: sum(purchaseList, 'kupan'), pending: sum(purchaseList, 'pending') } },
+            payments: { rows: paymentList, totals: { cash: sum(paymentList, 'cash'), online: sum(paymentList, 'online'), kupan: sum(paymentList, 'kupan'), total: sum(paymentList, 'total') } },
+            pending: { rows: pendingList, totals: { amount: sum(pendingList, 'amount'), paid: sum(pendingList, 'paid'), kupan: sum(pendingList, 'kupan'), pending: sum(pendingList, 'pending') } },
+            kupan: { rows: kupanList, totals: { kupan: sum(kupanList, 'kupan') } },
+        });
+    } catch (error) {
+        logger.error(`[getVendorAccount Error]: ${error.message}`, { stack: error.stack });
+        return sendErrorResponse(res, HTTP_STATUS.INTERNAL_SERVER_ERROR, 'Failed to load vendor account.', error.message);
+    }
+};
+
+/**
  * @desc    Record money given to a vendor: Cash + Online (bank account required) + Kupan, on a date (default today)
  * @route   POST /api/admin/vendor-history/payments   body: { vendorId, paymentDate?, cash, online, bankSettingId, kupan, note }
  * @access  Private (Admin)

@@ -214,10 +214,18 @@ export const createVendorOrder = async (req, res) => {
 export const getAllVendorOrders = async (req, res) => {
     try {
         const { limit, offset, page } = getPaginationOptions(req.query);
-        const { search, status, today } = req.query;
+        const { search, status, today, startDate, endDate } = req.query;
         const where = {};
 
         if (status) where.status = status;
+
+        // Order date range (India dates, both optional)
+        const isYMD = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''));
+        const rangeWhere = {};
+        if (isYMD(startDate)) rangeWhere[Op.gte] = new Date(`${startDate}T00:00:00.000+05:30`);
+        if (isYMD(endDate)) rangeWhere[Op.lt] = new Date(new Date(`${endDate}T00:00:00.000+05:30`).getTime() + 24 * 60 * 60 * 1000);
+        const hasRange = Object.getOwnPropertySymbols(rangeWhere).length > 0;
+        if (hasRange) where.createdAt = rangeWhere;
 
         if (today === 'true') {
             const startOfDay = new Date();
@@ -308,19 +316,46 @@ export const getAllVendorOrders = async (req, res) => {
         const baseSearchWhere = { ...where };
         delete baseSearchWhere.status;
         delete baseSearchWhere.createdAt;
+        // The date range (when given) applies to the tab counts and amounts too
+        const countWhere = hasRange ? { ...baseSearchWhere, createdAt: rangeWhere } : baseSearchWhere;
 
         const statusCounts = {
             Today: await VendorOrder.count({ where: { ...baseSearchWhere, createdAt: { [Op.between]: [startToday, endToday] } } }),
-            Pending: await VendorOrder.count({ where: { ...baseSearchWhere, status: 'Pending' } }),
-            Received: await VendorOrder.count({ where: { ...baseSearchWhere, status: 'Received' } }),
-            Cancelled: await VendorOrder.count({ where: { ...baseSearchWhere, status: 'Cancelled' } }),
+            All: await VendorOrder.count({ where: countWhere }),
+            Pending: await VendorOrder.count({ where: { ...countWhere, status: 'Pending' } }),
+            Received: await VendorOrder.count({ where: { ...countWhere, status: 'Received' } }),
+            Cancelled: await VendorOrder.count({ where: { ...countWhere, status: 'Cancelled' } }),
         };
+
+        // Amounts by status: received orders at their purchase bill amount, others at the order estimate
+        // (Σ quotation / purchase price × qty). Total Purchase = Received + Pending (cancelled left out).
+        const amountRows = await VendorOrder.findAll({
+            where: countWhere,
+            attributes: ['id', 'status', 'items'],
+            include: [{ model: PurchaseBill, as: 'bill', attributes: ['totalAmount'], required: false }],
+        });
+        const amountTotals = { Pending: 0, Received: 0, Cancelled: 0 };
+        const qtyTotals = { Pending: 0, Received: 0, Cancelled: 0 };
+        for (const o of amountRows) {
+            const items = Array.isArray(o.items) ? o.items : [];
+            const estimate = items.reduce((s, it) => s + (Number(it.quotationPrice || it.purchasePrice || 0) * Number(it.qty || 0)), 0);
+            const qty = items.reduce((s, it) => s + (Number(it.qty) || 0), 0);
+            const amount = o.status === 'Received' && o.bill && Number(o.bill.totalAmount) > 0 ? Number(o.bill.totalAmount) : estimate;
+            if (amountTotals[o.status] === undefined) continue;
+            amountTotals[o.status] += amount;
+            qtyTotals[o.status] += qty;
+        }
+        const round2 = (n) => Math.round(n * 100) / 100;
+        Object.keys(amountTotals).forEach(k => { amountTotals[k] = round2(amountTotals[k]); });
+        amountTotals.Total = round2(amountTotals.Pending + amountTotals.Received);
 
         res.status(200).json({
             status: 'success',
             data: {
                 data: orders,
                 statusCounts,
+                amountTotals,
+                qtyTotals,
                 pagination: {
                     totalRecords: count,
                     totalPages: Math.ceil(count / limit),
